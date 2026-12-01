@@ -122,6 +122,10 @@ export const QuizSection = React.memo(function QuizSection() {
     const onKey = (e: KeyboardEvent) => {
       // Авто-повтор клавиши (зажатый Enter) не должен давать двойные переходы
       if (e.repeat) return
+      // Открытый диалог (поиск, закладки и т.п.) перехватывает ввод:
+      // иначе цифры 1–4/Enter/стрелки отвечали бы на квиз «под модалкой»,
+      // даже когда фокус на неинтерактивном элементе диалога
+      if (document.querySelector('[role="dialog"]')) return
       const active = document.activeElement
       // В текстовых полях шорткаты не перехватываем вовсе
       if (

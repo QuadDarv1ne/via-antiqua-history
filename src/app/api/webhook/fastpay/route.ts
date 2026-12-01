@@ -313,13 +313,15 @@ async function handlePaymentCompleted(data: unknown) {
     // Та же защита от гонки, что в restore-path: если у пользователя уже
     // активна другая подписка (оплачен параллельный платёж чуть раньше),
     // этот платёж не создаёт вторую активную подписку — иначе после двух
-    // оплат было бы два активных статуса. Истёкшая подписка (срок прошёл,
+    // оплат было бы два активных статуса. Учитываем и 'pending' (как в
+    // restore-path): параллельный pending-платёж вот-вот станет активным,
+    // и две подписки не должны пересечься. Истёкшая подписка (срок прошёл,
     // но статус остался 'active' — см. expireSubscriptions) конкурентом не
     // считается: иначе повторная оплата после истечения «гасила» бы новую
     // подписку, и пользователь платил бы без доступа
     const otherActive = db
       .prepare(
-        "SELECT id FROM subscriptions WHERE user_id = ? AND status = 'active' AND expires_at > datetime('now') AND payment_id != ?",
+        "SELECT id FROM subscriptions WHERE user_id = ? AND status IN ('active', 'pending') AND expires_at > datetime('now') AND payment_id != ?",
       )
       .get(payment.user_id, payment.id) as { id: string } | undefined;
 
@@ -472,12 +474,18 @@ async function handlePaymentRefunded(data: unknown) {
     `,
     ).run(now, payment.id);
 
+    // Возврат средств забирает доступ СРАЗУ. Недостаточно перевести
+    // подписку в 'cancelled': /api/subscription/status отдаёт отменённую
+    // подписку с неистёкшим expires_at как действующую («доступ до конца
+    // оплаченного периода» — это про отмену пользователем, а не про
+    // возврат денег). Поэтому переводим в 'expired' и обнуляем срок
     db.prepare(
       `
       UPDATE subscriptions
-      SET status = 'cancelled',
+      SET status = 'expired',
+          expires_at = datetime('now'),
           updated_at = ?
-      WHERE payment_id = ? AND status IN ('active', 'pending')
+      WHERE payment_id = ? AND status IN ('active', 'pending', 'cancelled')
     `,
     ).run(now, payment.id);
   })();

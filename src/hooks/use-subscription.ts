@@ -13,10 +13,12 @@ export function useSubscription(enabled = true) {
     return {
       hasSubscription: ctx.hasSubscription,
       subscriptionLoading: false,
+      subscriptionError: false,
     };
   }
   return {
     hasSubscription: ctx.hasSubscription,
     subscriptionLoading: ctx.subscriptionLoading,
+    subscriptionError: ctx.subscriptionError,
   };
 }

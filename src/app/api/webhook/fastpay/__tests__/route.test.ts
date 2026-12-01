@@ -332,7 +332,7 @@ describe('POST /api/webhook/fastpay', () => {
     expect(res.status).toBe(500)
   })
 
-  it('cancels subscription and marks refunded on payment.refunded', async () => {
+  it('revokes access on payment.refunded: marks refunded and expires the subscription', async () => {
     const userId = randomUUID()
     const { paymentId, subId } = await seedPayment(userId)
     const completed = {
@@ -356,7 +356,17 @@ describe('POST /api/webhook/fastpay', () => {
     const res = await POST(buildRequest(refunded, sign(JSON.stringify(refunded))))
     expect(res.status).toBe(200)
     expect(paymentRow(paymentId).status).toBe('refunded')
-    expect(subscriptionRow(subId).status).toBe('cancelled')
+    // 'expired' + срок в прошлом: статус-эндпоинт отдаёт 'cancelled' с
+    // неистёкшим сроком как ДЕЙСТВУЮЩУЮ подписку, поэтому одного 'cancelled'
+    // после возврата денег недостаточно — доступ остался бы оплаченным
+    expect(subscriptionRow(subId).status).toBe('expired')
+    const stillActive = getDb()
+      .prepare(
+        `SELECT id FROM subscriptions
+         WHERE id = ? AND status IN ('active', 'cancelled') AND expires_at > datetime('now')`,
+      )
+      .get(subId)
+    expect(stillActive).toBeUndefined()
   })
 
   it('is idempotent: duplicate payment.refunded is skipped', async () => {

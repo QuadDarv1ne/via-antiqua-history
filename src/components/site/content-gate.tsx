@@ -2,9 +2,10 @@
 
 import * as React from 'react'
 import Link from 'next/link'
-import { Lock, BookOpen, CreditCard, Crown } from 'lucide-react'
+import { Lock, BookOpen, CreditCard, Crown, RefreshCw } from 'lucide-react'
 import { useAuth } from '@/contexts/AuthContext'
 import { useSubscription } from '@/hooks/use-subscription'
+import { useSubscriptionContext } from '@/contexts/SubscriptionContext'
 import { SUBSCRIPTION_PRICE } from '@/lib/constants'
 
 interface ContentGateProps {
@@ -24,9 +25,48 @@ export const ContentGate = React.memo(function ContentGate({
   id,
 }: ContentGateProps) {
   const { user, loading } = useAuth()
-  const { hasSubscription, subscriptionLoading } = useSubscription(restricted)
+  const { hasSubscription, subscriptionLoading, subscriptionError } =
+    useSubscription(restricted)
+  const { refresh: refreshSubscription } = useSubscriptionContext()
 
   const isLoading = loading || (user && restricted && subscriptionLoading)
+
+  // Проверка доступа не удалась (сеть/сервер): подписчику нельзя показывать
+  // paywall, поэтому предлагаем повторить запрос, а не «Оформить подписку»
+  if (user && restricted && subscriptionError) {
+    return (
+      <section id={id} className="py-20 md:py-28 scroll-mt-20">
+        <div className="container mx-auto max-w-7xl px-4">
+          <div className="mb-10 md:mb-14">
+            <div className="h-0.5 w-12 rounded-full bg-primary/30 mb-4" />
+            <h2 className="font-display text-2xl sm:text-3xl md:text-5xl font-semibold mb-3 sm:mb-4">
+              {title}
+            </h2>
+            <p className="text-sm sm:text-base md:text-lg text-muted-foreground max-w-2xl">
+              {subtitle}
+            </p>
+          </div>
+          <div
+            role="status"
+            className="rounded-xl border border-border bg-card min-h-[240px] flex flex-col items-center justify-center gap-4 p-6 text-center"
+          >
+            <p className="text-sm md:text-base text-muted-foreground max-w-md">
+              Не удалось проверить статус подписки. Проверьте подключение к сети
+              и попробуйте ещё раз.
+            </p>
+            <button
+              type="button"
+              onClick={refreshSubscription}
+              className="inline-flex items-center justify-center gap-2 h-10 px-5 rounded-lg bg-primary text-primary-foreground font-medium hover:bg-primary/90 transition-colors text-sm"
+            >
+              <RefreshCw className="h-4 w-4" aria-hidden="true" />
+              Повторить
+            </button>
+          </div>
+        </div>
+      </section>
+    )
+  }
 
   if (isLoading) {
     return (

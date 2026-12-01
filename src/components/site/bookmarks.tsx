@@ -127,6 +127,11 @@ export function BookmarksProvider({ children }: { children: React.ReactNode }) {
   // Отложенные ретраи синхронизации: отменяются при размонтировании и смене
   // пользователя, чтобы не отправлять запросы «чужому» аккаунту
   const retryTimersRef = React.useRef<Set<ReturnType<typeof setTimeout>>>(new Set())
+  // Id закладок, удалённых, пока серверный GET-запрос был в полёте: их нельзя
+  // возвращать в список при слиянии с устаревшим серверным ответом — иначе
+  // удалённая закладка «воскресает». Записи актуальны только на время одного
+  // цикла синхронизации (см. sync-эффект).
+  const deletedDuringSyncRef = React.useRef<Set<string>>(new Set())
 
   React.useEffect(() => {
     const timers = retryTimersRef.current
@@ -137,9 +142,9 @@ export function BookmarksProvider({ children }: { children: React.ReactNode }) {
   }, [])
 
   const syncRemote = React.useCallback(
-    (method: 'POST' | 'DELETE', payload: unknown) => {
+    (method: 'POST' | 'DELETE', payload: unknown): Promise<boolean> => {
       // Одна ретрай-попытка при сетевой ошибке: не теряем закладку молча
-      const attempt = (retry: boolean) => {
+      const attempt = (retry: boolean): Promise<boolean> => {
         // Перед ретраем POST проверяем, что закладки всё ещё в списке:
         // пользователь мог удалить их, пока попытка ждала — иначе ретрай
         // «воскресил» бы удалённые закладки на сервере
@@ -149,27 +154,72 @@ export function BookmarksProvider({ children }: { children: React.ReactNode }) {
           const stillPresent = items.every((it) =>
             bookmarksRef.current.some((b) => b.id === it.id),
           )
-          if (!stillPresent) return
+          if (!stillPresent) return Promise.resolve(false)
         }
-        fetch('/api/bookmarks', {
+        // Перед ретраем DELETE проверяем, что закладки всё ещё ОТСУТСТВУЮТ:
+        // пользователь мог добавить их заново, пока попытка ждала — иначе
+        // ретрай молча удалил бы только что добавленную закладку
+        if (method === 'DELETE' && retry) {
+          const p = payload as { ids?: string[] }
+          const ids = p.ids ?? []
+          const stillAbsent = ids.every(
+            (id) => !bookmarksRef.current.some((b) => b.id === id),
+          )
+          if (!stillAbsent) return Promise.resolve(false)
+        }
+        return fetch('/api/bookmarks', {
           method,
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
-        }).catch(() => {
-          if (retry) {
-            const timer = setTimeout(() => {
-              // Удаляем сработавший таймер из Set — иначе при повторных
-              // сетевых ошибках Set неограниченно растёт
-              retryTimersRef.current.delete(timer)
-              attempt(false)
-            }, 1500)
-            retryTimersRef.current.add(timer)
-          } else {
-            // Network error — silently ignore
-          }
         })
+          .then((res) => {
+            if (!res.ok) throw new Error(`HTTP ${res.status}`)
+            // POST прошёл успешно — компенсируем гонку «DELETE дошёл раньше
+            // POST»: если часть закладок была удалена локально, пока запрос
+            // летел, удаляем их и на сервере (удаление отсутствующих строк
+            // безвредно — DELETE идемпотентен)
+            if (method === 'POST') {
+              const p = payload as {
+                item?: BookmarkItem
+                items?: BookmarkItem[]
+              }
+              const items = p.items ?? (p.item ? [p.item] : [])
+              const removedIds = items
+                .filter(
+                  (it) =>
+                    !bookmarksRef.current.some((b) => b.id === it.id),
+                )
+                .map((it) => it.id)
+              if (removedIds.length > 0) {
+                fetch('/api/bookmarks', {
+                  method: 'DELETE',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ ids: removedIds }),
+                }).catch(() => {
+                  // Сетевая ошибка компенсирующего DELETE: закладка может
+                  // «воскреснуть» на сервере, но локальный список актуален,
+                  // и следующий GET-merge это состояние не вернёт
+                })
+              }
+            }
+            return true
+          })
+          .catch((err) => {
+            if (retry && err?.name !== 'AbortError') {
+              return new Promise<boolean>((resolve) => {
+                const timer = setTimeout(() => {
+                  // Удаляем сработавший таймер из Set — иначе при повторных
+                  // сетевых ошибках Set неограниченно растёт
+                  retryTimersRef.current.delete(timer)
+                  resolve(attempt(false))
+                }, 1500)
+                retryTimersRef.current.add(timer)
+              })
+            }
+            return false
+          })
       }
-      attempt(true)
+      return attempt(true)
     },
     [],
   )
@@ -184,14 +234,15 @@ export function BookmarksProvider({ children }: { children: React.ReactNode }) {
       next = parseStoredBookmarks(localStorage.getItem(storageKey))
       // Гостевые закладки (сохранённые до входа) мигрируем в аккаунт:
       // иначе они «пропали» бы при переключении ключа хранилища.
-      // Ключ удаляем, чтобы при повторном входе не импортировать их снова.
+      // Ключ НЕ удаляем здесь: его удаление отложено до успешной загрузки
+      // на сервер (см. sync-эффект) — при сетевой ошибке миграция
+      // повторится при следующем входе, и гостевые данные не потеряются
       if (isLoggedIn && storageKey !== GUEST_STORAGE_KEY) {
         const guestRaw = localStorage.getItem(GUEST_STORAGE_KEY)
         const guest = parseStoredBookmarks(guestRaw)
         if (guest.length > 0) {
           next = mergeBookmarkLists(next, guest)
         }
-        localStorage.removeItem(GUEST_STORAGE_KEY)
       }
     } catch {
       // Corrupted data — start fresh
@@ -219,6 +270,9 @@ export function BookmarksProvider({ children }: { children: React.ReactNode }) {
   React.useEffect(() => {
     if (!hydrated) return
     if (!user) return
+    // Новый цикл синхронизации: забываем удаления прошлого цикла, чтобы
+    // их id не вычёркивались из слияния вечно
+    deletedDuringSyncRef.current.clear()
     const sync = async () => {
       try {
         const res = await fetch('/api/bookmarks')
@@ -234,11 +288,34 @@ export function BookmarksProvider({ children }: { children: React.ReactNode }) {
             (b) => !serverIds.has(b.id),
           )
           if (toUpload.length > 0) {
-            syncRemote('POST', { items: toUpload })
+            const uploaded = await syncRemote('POST', { items: toUpload })
+            // При сетевой ошибке гостевой ключ не трогаем: миграция
+            // повторится при следующем входе, данные не потеряются
+            if (!uploaded) return
+          }
+          // Гостевые закладки загружены на сервер (или уже были там) —
+          // ключ можно удалить, повторный импорт не нужен
+          try {
+            localStorage.removeItem(GUEST_STORAGE_KEY)
+          } catch {
+            // Storage unavailable — silently ignore
+          }
+          // Закладки, удалённые локально, пока GET был в полёте, могут всё
+          // ещё оставаться на сервере (GET обработан раньше нашего DELETE) —
+          // устаревший список их не вернёт, но сервер нужно дочистить,
+          // иначе они «воскреснут» при следующей загрузке страницы
+          const tombstonedOnServer = server.filter((s) =>
+            deletedDuringSyncRef.current.has(s.id),
+          )
+          if (tombstonedOnServer.length > 0) {
+            syncRemote('DELETE', {
+              ids: tombstonedOnServer.map((s) => s.id),
+            })
           }
           setBookmarks((local) => {
             const localIds = new Map(local.map((b) => [b.id, b]))
             for (const s of server) {
+              if (deletedDuringSyncRef.current.has(s.id)) continue
               if (!localIds.has(s.id)) {
                 localIds.set(s.id, s)
               }
@@ -252,6 +329,22 @@ export function BookmarksProvider({ children }: { children: React.ReactNode }) {
     }
     sync()
   }, [user, hydrated, syncRemote])
+
+  // Синхронизация между вкладками: изменение закладок в другой вкладке
+  // (или другом окне того же аккаунта) сразу отражается в текущей.
+  // storage-событие не приходит в вкладку, сделавшую запись, — цикл
+  // «запись → событие → запись» невозможен
+  React.useEffect(() => {
+    if (!hydrated) return
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== storageKey || e.newValue === null) return
+      const parsed = parseStoredBookmarks(e.newValue)
+      bookmarksRef.current = parsed
+      setBookmarks(parsed)
+    }
+    window.addEventListener('storage', onStorage)
+    return () => window.removeEventListener('storage', onStorage)
+  }, [storageKey, hydrated])
 
   React.useEffect(() => {
     if (!hydrated) return
@@ -301,6 +394,9 @@ export function BookmarksProvider({ children }: { children: React.ReactNode }) {
     showToast(item.title, !exists)
     if (!user) return
     if (exists) {
+      // Tombstone: защита от «воскрешения» устаревшим серверным списком,
+      // пока DELETE в полёте (см. sync-эффект)
+      deletedDuringSyncRef.current.add(item.id)
       syncRemote('DELETE', { ids: [item.id] })
     } else {
       syncRemote('POST', { item })
@@ -312,13 +408,16 @@ export function BookmarksProvider({ children }: { children: React.ReactNode }) {
     bookmarksRef.current = next
     setBookmarks(next)
     if (user) {
+      deletedDuringSyncRef.current.add(id)
       syncRemote('DELETE', { ids: [id] })
     }
   }, [user, syncRemote])
 
   const clear = React.useCallback(() => {
     if (user && bookmarksRef.current.length > 0) {
-      syncRemote('DELETE', { ids: bookmarksRef.current.map((b) => b.id) })
+      const ids = bookmarksRef.current.map((b) => b.id)
+      ids.forEach((id) => deletedDuringSyncRef.current.add(id))
+      syncRemote('DELETE', { ids })
     }
     bookmarksRef.current = []
     setBookmarks([])

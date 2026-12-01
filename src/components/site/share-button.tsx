@@ -12,6 +12,24 @@ import { cn } from '@/lib/utils'
 
 const COPIED_DURATION = 2000
 
+/**
+ * Абсолютный адрес для «Поделиться»: `href` разрешается относительно
+ * текущего адреса страницы. Возвращает '' до гидрации, когда адрес
+ * страницы ещё неизвестен.
+ */
+export function resolveShareUrl(
+  href: string | undefined,
+  currentUrl: string,
+): string {
+  if (!currentUrl) return ''
+  if (!href) return currentUrl
+  try {
+    return new URL(href, currentUrl).href
+  } catch {
+    return currentUrl
+  }
+}
+
 interface ShareButtonProps {
   title: string
   href?: string
@@ -21,10 +39,16 @@ interface ShareButtonProps {
 export function ShareButton({ title, href, className }: ShareButtonProps) {
   const [copied, setCopied] = React.useState(false)
   const [open, setOpen] = React.useState(false)
-  const [mounted, setMounted] = React.useState(false)
+  // Адрес страницы известен только в браузере. Держим его в состоянии, а не
+  // читаем window прямо в useMemo: при первом (серверном) рендере адреса нет,
+  // и закэшированное пустое значение переживало бы гидрацию — «Копировать
+  // ссылку» копировало пустую строку, а соцсети открывались с пустым url
+  const [currentUrl, setCurrentUrl] = React.useState('')
   const timerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
 
-  React.useEffect(() => { setMounted(true) }, [])
+  React.useEffect(() => {
+    setCurrentUrl(window.location.href)
+  }, [])
 
   React.useEffect(() => {
     return () => {
@@ -33,8 +57,8 @@ export function ShareButton({ title, href, className }: ShareButtonProps) {
   }, [])
 
   const shareUrl = React.useMemo(
-    () => typeof window !== 'undefined' ? (href ? new URL(href, window.location.origin).href : window.location.href) : '',
-    [href]
+    () => resolveShareUrl(href, currentUrl),
+    [href, currentUrl],
   )
   const shareData = React.useMemo(() => ({
     title,
@@ -72,7 +96,7 @@ export function ShareButton({ title, href, className }: ShareButtonProps) {
     },
   ], [shareUrl, shareData])
 
-  if (!mounted) {
+  if (!currentUrl) {
     return <span className="inline-block h-8 w-8" aria-hidden="true" />
   }
 

@@ -16,7 +16,7 @@ type AuthState = {
     password: string,
     name: string,
   ) => Promise<{ ok: boolean; error?: string }>;
-  logout: () => Promise<void>;
+  logout: () => Promise<boolean>;
   refresh: () => Promise<void>;
 };
 
@@ -141,8 +141,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [refresh],
   );
 
-  const logout = React.useCallback(async () => {
+  // Возвращает true, только если сессия действительно инвалидирована:
+  // вызывающему нужно знать результат, чтобы не уводить пользователя на
+  // страницу входа, когда выход не удался (профиль сейчас редиректит всегда)
+  const logout = React.useCallback(async (): Promise<boolean> => {
     try {
+      // Инвалидируем in-flight refresh: если его ответ уже прошёл через
+      // `await res.json()` (и версию в строке 70 проверил до отмены), он
+      // успел бы вызвать setUser(data) уже ПОСЛЕ нашего setUser(null) —
+      // и пользователь «воскрес» бы в системе после выхода. Бамп версии
+      // гарантирует, что любой завершающийся refresh молча отбросится.
+      refreshVersionRef.current++;
       refreshAbortRef.current?.abort();
       const res = await fetch("/api/auth/logout", { method: "POST" });
       if (!res.ok) {
@@ -153,10 +162,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         throw new Error(`HTTP ${res.status}`);
       }
       setUser(null);
+      return true;
     } catch {
       // Сетевая ошибка или сбой сервера: сессия не инвалидирована на
       // сервере, поэтому пользователя оставляем в системе — повторная
       // попытка выхода при следующем клике корректно завершит сессию
+      return false;
     }
   }, []);
 

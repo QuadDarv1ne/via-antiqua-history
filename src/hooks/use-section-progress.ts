@@ -104,10 +104,15 @@ export function useSectionProgress(sectionIds: string[]) {
     let rescanTimer: ReturnType<typeof setInterval> | null = null;
     let disposed = false;
 
-    // Страховка для секций, смонтированных позже 30-й секунды (медленная
-    // сеть, тяжёлый чанк): MutationObserver мог не заметить подгрузку, а
-    // полное отключение сканирования «заморозило» бы прогресс навсегда.
-    // Редкий интервальный перескан работает, пока не найдены все секции.
+    // Страховка для секций, смонтированных позже: MutationObserver мог не
+    // заметить подгрузку. Редкий перескан работает ограниченное время и
+    // прекращается, как только найдены все секции или истёк бюджет попыток —
+    // иначе интервал жил бы всё время жизни страницы, каждые 10 секунд
+    // обходя document.getElementById для секций, которых в разметке нет
+    // (например, платные секции у пользователя без подписки)
+    const MAX_RESCANS = 18; // ~3 минуты
+    let rescans = 0;
+
     const stopRescan = () => {
       mutationObserver?.disconnect();
       mutationObserver = null;
@@ -138,10 +143,14 @@ export function useSectionProgress(sectionIds: string[]) {
 
       rescanTimer = setInterval(() => {
         if (disposed) return;
+        rescans++;
         observeMissing();
-        // Останавливаемся в любом случае, когда нашли все секции —
-        // независимо от того, нашлись ли они в этом тике или раньше
-        if (observed.size === sectionIds.length) stopRescan();
+        // Останавливаемся, когда нашли все секции — независимо от того,
+        // нашлись ли они в этом тике или раньше — или когда бюджет
+        // пересканирований исчерпан
+        if (observed.size === sectionIds.length || rescans >= MAX_RESCANS) {
+          stopRescan();
+        }
       }, 10000);
     }
 

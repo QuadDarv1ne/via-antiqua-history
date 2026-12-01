@@ -64,7 +64,10 @@ self.addEventListener("fetch", (event) => {
           }
           return networkResponse;
         } catch {
-          return cache.match(request);
+          // respondWith должен получить Response: cache.match может вернуть
+          // undefined, и тогда запрос падал бы с TypeError вместо сетевой ошибки
+          const cached = await cache.match(request);
+          return cached || Response.error();
         }
       }),
     );
@@ -87,10 +90,13 @@ self.addEventListener("fetch", (event) => {
           });
           return response;
         })
-        .catch(() => {
-          return caches.match(request).then((cached) => {
-            return cached || caches.match("/");
-          });
+        .catch(async () => {
+          // Последний рубеж: закэшированная страница или оболочка приложения.
+          // Всегда Response — иначе respondWith отвергает запрос с TypeError
+          const cached = await caches.match(request);
+          if (cached) return cached;
+          const shell = await caches.match("/");
+          return shell || Response.error();
         }),
     );
     return;
@@ -118,9 +124,14 @@ self.addEventListener("fetch", (event) => {
           return response;
         })
         .catch(() => {
+          // Ответ обязателен: undefined из обработчика — TypeError и
+          // «сломанный» ресурс вместо честной сетевой ошибки. HTML-навигации
+          // отдаём оболочку из кэша, остальное — сетевую ошибку (HTML вместо
+          // CSS/JS сломал бы страницу сильнее)
           if (request.headers.get("accept")?.includes("text/html")) {
-            return caches.match("/");
+            return caches.match("/").then((fallback) => fallback || Response.error());
           }
+          return Response.error();
         });
     }),
   );

@@ -30,6 +30,7 @@ export default function ProfilePage() {
   const [error2fa, setError2fa] = React.useState('')
   const [copiedIdx, setCopiedIdx] = React.useState(-1)
   const [loggingOut, setLoggingOut] = React.useState(false)
+  const [logoutError, setLogoutError] = React.useState('')
   const [totpPassword, setTotpPassword] = React.useState('')
   const [paymentQrError, setPaymentQrError] = React.useState(false)
   const timerRef = React.useRef<ReturnType<typeof setTimeout>[]>([])
@@ -295,12 +296,18 @@ export default function ProfilePage() {
   }
 
   const handleLogout = async () => {
+    setLogoutError('')
     setLoggingOut(true)
     try {
-      await logout()
-      router.push('/login')
-    } catch {
-      // logout failed — stay on page
+      // Уходим на /login только при подтверждённом выходе: при сетевой
+      // ошибке сессия на сервере жива, и редирект просто вернул бы
+      // пользователя обратно в профиль
+      const ok = await logout()
+      if (ok) {
+        router.push('/login')
+      } else {
+        setLogoutError('Не удалось выйти. Проверьте подключение и попробуйте снова')
+      }
     } finally {
       setLoggingOut(false)
     }
@@ -1097,6 +1104,9 @@ export default function ProfilePage() {
           <motion.div
             variants={{ hidden: { opacity: 0, y: 16 }, visible: { opacity: 1, y: 0 } }}
           >
+            {logoutError && (
+              <p role="alert" className="text-sm text-destructive mb-3">{logoutError}</p>
+            )}
             <button type="button"
               onClick={handleLogout}
               disabled={loggingOut}

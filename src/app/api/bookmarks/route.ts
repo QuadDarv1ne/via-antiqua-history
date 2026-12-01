@@ -9,10 +9,13 @@ import { readJsonBody } from "@/lib/auth/request";
 import { BookmarkRowSchema, type ValidatedBookmarkRow } from "@/lib/auth/schemas";
 
 const RATE_LIMIT = { windowMs: 60 * 1000, max: 20 };
-// Vary: Cookie — ответ персональный: без него браузер мог бы отдать
-// закладки пользователя A пользователю B с того же URL (утечка данных)
+// Ответ персональный и изменяется каждым POST/DELETE: кэш браузера
+// (max-age/stale-while-revalidate) отдавал бы устаревший список сразу после
+// удаления закладки, и она «воскресала» в интерфейсе. Поэтому no-store —
+// список всегда приходит с сервера. Vary: Cookie дополнительно страхует от
+// кэширования прокси, если заголовок когда-нибудь ослабят
 const CACHE_HEADERS = {
-  "Cache-Control": "private, max-age=10, stale-while-revalidate=30",
+  "Cache-Control": "no-store",
   "Vary": "Cookie",
 };
 

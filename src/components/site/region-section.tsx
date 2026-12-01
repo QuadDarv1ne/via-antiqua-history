@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { MapPin, Calendar, Info, Lock } from "lucide-react";
+import { MapPin, Calendar, Info, Lock, RefreshCw } from "lucide-react";
 import type { Region, Landmark } from "@/lib/history-data";
 import { cn, withAlpha } from "@/lib/utils";
 import {
@@ -19,6 +19,7 @@ import Link from "next/link";
 import { motion, AnimatePresence } from "framer-motion";
 import { useAuth } from "@/contexts/AuthContext";
 import { useSubscription } from "@/hooks/use-subscription";
+import { useSubscriptionContext } from "@/contexts/SubscriptionContext";
 
 export const RegionSection = React.memo(function RegionSection({
   region,
@@ -44,7 +45,8 @@ export const RegionSection = React.memo(function RegionSection({
   const activeCity =
     region.cities.find((c) => c.id === activeCityId) ?? region.cities[0];
   const { user } = useAuth();
-  const { hasSubscription, subscriptionLoading } = useSubscription(!!restricted);
+  const { hasSubscription, subscriptionLoading, subscriptionError } = useSubscription(!!restricted);
+  const { refresh: refreshSubscription } = useSubscriptionContext();
 
   const cityBookmarkItem = React.useMemo(() => {
     if (!activeCity) return null
@@ -111,7 +113,27 @@ export const RegionSection = React.memo(function RegionSection({
           </p>
         </div>
 
-        {restricted && user && subscriptionLoading ? (
+        {restricted && user && subscriptionError ? (
+          // Проверка подписки не удалась — не показываем paywall подписчику,
+          // чей запрос не дошёл до сервера; предлагаем повторить
+          <div
+            role="status"
+            className="rounded-xl border border-border bg-card min-h-[240px] flex flex-col items-center justify-center gap-4 p-6 text-center"
+          >
+            <p className="text-sm text-muted-foreground max-w-sm">
+              Не удалось проверить статус подписки. Проверьте подключение к сети
+              и попробуйте ещё раз.
+            </p>
+            <button
+              type="button"
+              onClick={refreshSubscription}
+              className="inline-flex items-center justify-center gap-2 h-10 px-5 rounded-lg bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 transition-colors"
+            >
+              <RefreshCw className="h-4 w-4" aria-hidden="true" />
+              Повторить
+            </button>
+          </div>
+        ) : restricted && user && subscriptionLoading ? (
           // Ждём ответ /api/subscription/status: не показываем гейт подписчику
           <div className="rounded-xl border border-border bg-card overflow-hidden min-h-[360px] sm:min-h-[420px] md:min-h-[480px]">
             <div className="grid lg:grid-cols-12 gap-6 sm:gap-8 p-5 sm:p-8">

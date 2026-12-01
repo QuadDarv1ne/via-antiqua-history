@@ -64,6 +64,19 @@ export function SearchDialog({
   const [index, setIndex] = React.useState<SearchItem[]>([])
   // Уведомление о недоступном разделе (результат ведёт за гейт подписки)
   const [blockedNotice, setBlockedNotice] = React.useState<string | null>(null)
+  // Интервал ретраев прокрутки к лениво подгружаемой секции: без очистки при
+  // размонтировании (уход со страницы, закрытие диалога) таймер продолжал бы
+  // работать и дёргать setState у уже удалённого компонента
+  const retryRef = React.useRef<number | null>(null)
+
+  React.useEffect(() => {
+    return () => {
+      if (retryRef.current) {
+        window.clearInterval(retryRef.current)
+        retryRef.current = null
+      }
+    }
+  }, [])
 
   // Build search index lazily when dialog first opens
   React.useEffect(() => {
@@ -128,6 +141,12 @@ export function SearchDialog({
     if (!open) {
       setQuery('')
       setBlockedNotice(null)
+      // Ретраи прокрутки относятся к прошлому выбору — не даём им сработать
+      // уже после закрытия диалога
+      if (retryRef.current) {
+        window.clearInterval(retryRef.current)
+        retryRef.current = null
+      }
     }
   }, [open])
 
@@ -151,11 +170,13 @@ export function SearchDialog({
       // может просто ещё не успеть смонтироваться, даже если доступ есть.
       // Пробуем ещё пару раз с короткой задержкой, и только потом решаем,
       // что секция недоступна
+      if (retryRef.current) window.clearInterval(retryRef.current)
       let attempts = 0
       const retry = window.setInterval(() => {
         attempts++
         if (scrollTo() || attempts >= 3) {
           window.clearInterval(retry)
+          if (retryRef.current === retry) retryRef.current = null
           if (attempts >= 3 && !document.getElementById(id)) {
             setBlockedNotice(
               'Этот раздел доступен после входа в аккаунт или оформления подписки',
@@ -163,6 +184,7 @@ export function SearchDialog({
           }
         }
       }, 300)
+      retryRef.current = retry
       return
     }
     onOpenChange(false)
