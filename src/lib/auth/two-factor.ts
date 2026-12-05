@@ -1,4 +1,4 @@
-import type Database from "better-sqlite3";
+import type { Db } from "./db";
 import { createHash } from "crypto";
 import { totp } from "./totp";
 
@@ -82,14 +82,14 @@ export async function verifySecondFactorCode(
 }
 
 /** Remove and persist a used recovery code. Returns true if it matched. */
-export function consumeRecoveryCode(
-  db: Database.Database,
+export async function consumeRecoveryCode(
+  db: Db,
   userId: string,
   code: string,
-): boolean {
-  const user = db
+): Promise<boolean> {
+  const user = (await db
     .prepare("SELECT recovery_codes FROM users WHERE id = ?")
-    .get(userId) as { recovery_codes?: string | null } | undefined;
+    .get(userId)) as { recovery_codes?: string | null } | undefined;
   const codes = getRecoveryCodes(user?.recovery_codes);
   const normalized = code.trim().toUpperCase();
   const hashed = hashCode(normalized);
@@ -100,7 +100,7 @@ export function consumeRecoveryCode(
   // Условный UPDATE: если параллельный запрос (другой инстанс) уже
   // поглотил код, исходная строка не совпадёт, changes === 0 — и код
   // не будет израсходован дважды
-  const res = db
+  const res = await db
     .prepare(
       "UPDATE users SET recovery_codes = ? WHERE id = ? AND recovery_codes = ?",
     )

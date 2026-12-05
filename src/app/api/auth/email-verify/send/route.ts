@@ -30,10 +30,10 @@ export async function POST(req: NextRequest) {
       return rateLimitResponse(rl.resetMs);
     }
 
-    const db = getDb();
-    const user = db
+    const db = await getDb();
+    const user = (await db
       .prepare("SELECT email, email_verified FROM users WHERE id = ?")
-      .get(session.userId) as
+      .get(session.userId)) as
       | { email: string; email_verified: number }
       | undefined;
 
@@ -50,24 +50,30 @@ export async function POST(req: NextRequest) {
     );
     const tokenId = generateToken(16);
 
-    // Создание и инвалидация старых кодов — в одной транзакции (см.
-    // forgot-password): параллельные запросы не оставляют «мёртвых» кодов
-    db.transaction(() => {
-      db.prepare(
+    // Создание и инвалидация старых кодов — последовательные await'ы вместо
+    // прежней транзакции (CAS-логика как в forgot-password: инвалидация
+    // помечает только used = 0, поглощение токена в confirm идёт условием
+    // used = 0, поэтому параллельные запросы не оставляют «мёртвых» кодов)
+    await db
+      .prepare(
         "DELETE FROM verification_tokens WHERE expires_at <= datetime('now')",
-      ).run();
-      db.prepare(
+      )
+      .run();
+    await db
+      .prepare(
         "UPDATE verification_tokens SET used = 1 WHERE user_id = ? AND type = 'email_verify' AND used = 0",
-      ).run(session.userId);
-      db.prepare(
+      )
+      .run(session.userId);
+    await db
+      .prepare(
         `INSERT INTO verification_tokens (id, user_id, type, code, expires_at) VALUES (?, ?, 'email_verify', ?, ?)`,
-      ).run(tokenId, session.userId, hashCode(code), expiresAt);
-    })();
+      )
+      .run(tokenId, session.userId, hashCode(code), expiresAt);
 
     const sent = await sendEmailVerificationCode(user.email, code);
 
     if (!sent) {
-      db.prepare("DELETE FROM verification_tokens WHERE id = ?").run(tokenId);
+      await db.prepare("DELETE FROM verification_tokens WHERE id = ?").run(tokenId);
       console.error(
         `Email verification send failed (user: ${session.userId})`,
       );

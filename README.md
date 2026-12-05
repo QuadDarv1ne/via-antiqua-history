@@ -79,6 +79,7 @@
 | **TypeScript 5** | Статическая типизация |
 | **React 19** | Библиотека пользовательского интерфейса |
 | **Tailwind CSS 4** | Утилитарные CSS-стили |
+| **libSQL / Turso** | База данных: локальный SQLite-файл или Turso (serverless) |
 | **shadcn/ui** | Компоненты интерфейса |
 | **Framer Motion** | Анимации и переходы |
 | **Lucide React** | Иконки |
@@ -111,6 +112,44 @@ npm run dev
    - `JWT_SECRET` — секретный ключ для JWT (сгенерируйте через `openssl rand -hex 32`)
    - `NEXT_PUBLIC_SITE_URL` — публичный URL вашего приложения
 3. Приложение автоматически соберётся и запустится через `amvera.yaml`
+
+### База данных: локальный SQLite или Turso
+
+Слой БД (`src/lib/auth/db.ts`) работает через `@libsql/client` в двух режимах:
+
+1. **Локальный SQLite-файл** (по умолчанию) — для dev, Docker и VM-деплоя
+   (Amvera): достаточно `DB_PATH=data/app.db`. Схема создаётся идемпотентно
+   при первом обращении.
+2. **Turso (libSQL over HTTP)** — для serverless-платформ (Vercel, Netlify),
+   где нативный SQLite-модуль не работает. Задайте переменные:
+   - `TURSO_DATABASE_URL` — например `libsql://via-antiqua-your-org.aws-eu-central-1.turso.io`
+   - `TURSO_AUTH_TOKEN` — токен доступа к базе
+
+Схему на Turso можно применить заранее (необязательно — приложение сделает
+это само при первом запросе):
+
+```bash
+npm run db:turso:migrate   # или node scripts/turso-migrate.mjs --dry-run
+```
+
+### Деплой на Vercel (ветка `vercel`)
+
+Ветка содержит `vercel.json` и Turso-режим БД. Порядок:
+
+1. Создайте базу в [Turso](https://turso.tech) (или CLI: `turso db create via-antiqua`)
+2. Получите токен: `turso db tokens create via-antiqua`
+3. Импортируйте репозиторий в Vercel, выберите ветку `vercel`
+4. В Project → Settings → Environment Variables задайте:
+   - `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`
+   - `JWT_SECRET`, `NEXT_PUBLIC_SITE_URL`
+   - опционально `SELECTEL_AI_API_KEY` (ИИ-куратор), SMTP-переменные, `FASTPAY_WEBHOOK_SECRET`
+5. Deploy
+
+### Деплой на Netlify (ветка `netlify`)
+
+Аналогично Vercel, но ветка `netlify` содержит `netlify.toml`
+(Next.js распознаётся автоматически через OpenNext adapter). Те же
+переменные окружения задаются в Site settings → Environment variables.
 
 ### ИИ-куратор (опционально)
 

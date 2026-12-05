@@ -99,10 +99,10 @@ export async function POST(req: NextRequest) {
       return rateLimitResponse(accountRl.resetMs);
     }
 
-    const db = getDb();
-    const user = db
+    const db = await getDb();
+    const user = (await db
       .prepare("SELECT id FROM users WHERE email = ?")
-      .get(email.toLowerCase()) as Record<string, unknown> | undefined;
+      .get(email.toLowerCase())) as Record<string, unknown> | undefined;
 
     if (!user) {
       // Выравниваем время ответа: для несуществующего email выполняем
@@ -120,39 +120,42 @@ export async function POST(req: NextRequest) {
     );
     const tokenId = generateToken(16);
 
-    // Создание токена и инвалидация старых — в ОДНОЙ транзакции: при
-    // параллельных запросах (двойной клик, атакующий + жертва) иначе
-    // был бы промежуток, когда первый токен уже создан, а его инвалидация
-    // ещё не выполнена — и второй запрос пометил бы его used, после чего
-    // первая инвалидация «добила» бы токен второго. Оба кода стали бы
-    // мёртвыми. В транзакции запросы сериализуются: последний побеждает,
-    // но хотя бы один код всегда остаётся валидным.
-    // Плата за атомарность: при сбое SMTP старые коды уже помечены used
-    // (новый токен откатывается ниже) — пользователь просто запросит код
+    // Создание токена и инвалидация старых — последовательные await'ы вместо
+    // прежней синхронной транзакции. Гонка при параллельных запросах
+    // (двойной клик, атакующий + жертва) закрывается CAS-условиями:
+    // инвалидация помечает только used = 0, а /reset-password поглощает
+    // токен условием used = 0 — второй запрос не «добьёт» токен первого,
+    // последний побеждает, но хотя бы один код всегда остаётся валидным.
+    // Плата за отказ от транзакции: при сбое SMTP старые коды уже помечены
+    // used (новый токен удаляется ниже) — пользователь просто запросит код
     // ещё раз, рассинхронизации «письмо есть, код мёртв» не возникает.
     // Код хранится хэшированным (sha256:) — при утечке БД коды сброса
     // пароля не читаются напрямую (как recovery-коды 2FA)
-    db.transaction(() => {
-      // Ленивая чистка истёкших токенов — таблица не разрастается бесконечно
-      db.prepare(
+    // Ленивая чистка истёкших токенов — таблица не разрастается бесконечно
+    await db
+      .prepare(
         "DELETE FROM verification_tokens WHERE expires_at <= datetime('now')",
-      ).run();
-      db.prepare(
+      )
+      .run();
+    await db
+      .prepare(
         "UPDATE verification_tokens SET used = 1 WHERE user_id = ? AND type = 'password_reset' AND used = 0",
-      ).run(user.id);
-      db.prepare(
+      )
+      .run(user.id as string);
+    await db
+      .prepare(
         `INSERT INTO verification_tokens (id, user_id, type, code, expires_at) VALUES (?, ?, 'password_reset', ?, ?)`,
-      ).run(tokenId, user.id, hashCode(code), expiresAt);
-    })();
+      )
+      .run(tokenId, user.id as string, hashCode(code), expiresAt);
 
     const sent = await sendPasswordResetEmail(email.toLowerCase(), code);
 
     if (!sent) {
-      // Откатываем новый токен (старые коды в этой транзакции уже помечены
-      // used — при сбое SMTP пользователь просто запросит код ещё раз).
+      // Откатываем новый токен (старые коды выше уже помечены used —
+      // при сбое SMTP пользователь просто запросит код ещё раз).
       // Ошибку логируем, но отвечаем тем же общим сообщением: иначе сбой
       // SMTP раскрывал бы, какие адреса зарегистрированы
-      db.prepare("DELETE FROM verification_tokens WHERE id = ?").run(tokenId);
+      await db.prepare("DELETE FROM verification_tokens WHERE id = ?").run(tokenId);
       // Email в лог не пишем: перечисление адресов через логи — такой же
       // вектор, как и через ответы (зарегистрированные адреса, которым
       // отправка «успешна», в логи не попадают)

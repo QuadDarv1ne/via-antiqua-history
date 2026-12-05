@@ -64,8 +64,8 @@ function bookmarkItem(id: string, title?: string) {
 
 async function loginAs(userId: string) {
   cookieStore.clear()
-  const db = getDb()
-  db.prepare(
+  const db = await getDb()
+  await db.prepare(
     `INSERT OR IGNORE INTO users (id, email, password_hash, name)
      VALUES (?, ?, ?, ?)`,
   ).run(userId, `${userId}@test.local`, 'hash', 'Test User')
@@ -75,9 +75,15 @@ async function loginAs(userId: string) {
   )
 }
 
-afterAll(() => {
-  getDb().close()
-  fs.rmSync(tmpDir, { recursive: true, force: true })
+afterAll(async () => {
+  ;(await getDb()).close()
+  // Windows: libSQL может отпускать файл БД с задержкой после close() —
+  // EPERM при очистке tmp не должен ронять набор тестов
+  try {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  } catch {
+    // tmpdir очищается ОС
+  }
 })
 
 describe('POST /api/bookmarks', () => {
@@ -109,15 +115,17 @@ describe('POST /api/bookmarks', () => {
     expect(json.ok).toBe(true)
     expect(json.data.upserted).toBe(1)
 
-    const rows = getDb()
+    const rows = (await (await getDb())
       .prepare('SELECT id, title FROM bookmarks WHERE user_id = ?')
-      .all(USER_ID) as Array<{ id: string; title: string }>
+      .all(USER_ID)) as Array<{ id: string; title: string }>
     expect(rows.some((r) => r.id === 'single' && r.title === 'City single')).toBe(
       true,
     )
   })
 
-  it('upserts a batch of items in one transaction', async () => {
+  it('upserts a batch of items', async () => {
+    // Пачка сохраняется последовательными upsert'ами: каждый идемпотентен
+    // по ключу (user_id, id), итоговое состояние списка то же
     await loginAs(USER_ID)
     const items = ['b1', 'b2', 'b3'].map((id) => bookmarkItem(id))
     const res = await POST(authRequest('POST', { items }))
@@ -125,9 +133,9 @@ describe('POST /api/bookmarks', () => {
     const json = await res.json()
     expect(json.data.upserted).toBe(3)
 
-    const rows = getDb()
+    const rows = (await (await getDb())
       .prepare('SELECT id FROM bookmarks WHERE user_id = ?')
-      .all(USER_ID) as Array<{ id: string }>
+      .all(USER_ID)) as Array<{ id: string }>
     expect(rows.map((r) => r.id).sort()).toEqual(
       ['b1', 'b2', 'b3', 'single'].sort(),
     )
@@ -153,9 +161,9 @@ describe('POST /api/bookmarks', () => {
       }),
     )
     expect(res.status).toBe(200)
-    const row = getDb()
+    const row = (await (await getDb())
       .prepare('SELECT title, type FROM bookmarks WHERE user_id = ? AND id = ?')
-      .get(USER_ID, 'sane') as { title: string; type: string }
+      .get(USER_ID, 'sane')) as { title: string; type: string }
     expect(row.title.length).toBe(200)
     expect(row.type).toBe('city')
   })
@@ -191,7 +199,7 @@ describe('DELETE /api/bookmarks', () => {
     const json = await res.json()
     expect(json.data.removed).toBe(1)
 
-    const rows = getDb()
+    const rows = await (await getDb())
       .prepare('SELECT id FROM bookmarks WHERE user_id = ? AND id = ?')
       .get(USER_ID, 'b1')
     expect(rows).toBeUndefined()

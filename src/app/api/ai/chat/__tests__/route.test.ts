@@ -64,8 +64,8 @@ function chatRequest(body?: unknown): NextRequest {
 
 async function loginAs() {
   cookieStore.clear();
-  const db = getDb();
-  db.prepare(
+  const db = await getDb();
+  await db.prepare(
     `INSERT OR IGNORE INTO users (id, email, password_hash, name)
      VALUES (?, ?, ?, ?)`,
   ).run(USER_ID, `${USER_ID}@test.local`, "hash", "Test User");
@@ -83,9 +83,15 @@ beforeAll(() => {
   clearRateLimitStore();
 });
 
-afterAll(() => {
-  getDb().close();
-  fs.rmSync(tmpDir, { recursive: true, force: true });
+afterAll(async () => {
+  (await getDb()).close();
+  // Windows: libSQL может отпускать файл БД с задержкой после close() —
+  // EPERM при очистке tmp не должен ронять набор тестов
+  try {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  } catch {
+    // tmpdir очищается ОС
+  }
 });
 
 describe("POST /api/ai/chat", () => {

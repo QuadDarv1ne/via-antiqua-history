@@ -68,8 +68,8 @@ export async function POST(req: NextRequest) {
     }
 
     // Проверка на существующего пользователя ДО хеширования пароля
-    const db = getDb();
-    const existing = db
+    const db = await getDb();
+    const existing = await db
       .prepare("SELECT id FROM users WHERE email = ?")
       .get(email.toLowerCase());
     if (existing) {
@@ -80,9 +80,11 @@ export async function POST(req: NextRequest) {
     const passwordHash = await hashPassword(password);
 
     try {
-      db.prepare(
-        "INSERT INTO users (id, email, password_hash, name) VALUES (?, ?, ?, ?)",
-      ).run(id, email.toLowerCase(), passwordHash, trimmedName);
+      await db
+        .prepare(
+          "INSERT INTO users (id, email, password_hash, name) VALUES (?, ?, ?, ?)",
+        )
+        .run(id, email.toLowerCase(), passwordHash, trimmedName);
     } catch (err) {
       // Гонка при параллельной регистрации с тем же email — UNIQUE constraint
       if (
@@ -103,19 +105,25 @@ export async function POST(req: NextRequest) {
     // код повторно в профиле («Подтвердить email»)
     try {
       const verifyCode = generateNumericCode(6);
-      db.transaction(() => {
-        db.prepare(
+      // Прежняя транзакция заменена последовательными await'ами: сначала
+      // гасим неиспользованные прежние коды (CAS-условие used = 0), затем
+      // вставляем новый. Повторный код перезаписывает действие старого,
+      // порядок операций сохранён
+      await db
+        .prepare(
           "UPDATE verification_tokens SET used = 1 WHERE user_id = ? AND type = 'email_verify' AND used = 0",
-        ).run(id);
-        db.prepare(
+        )
+        .run(id);
+      await db
+        .prepare(
           `INSERT INTO verification_tokens (id, user_id, type, code, expires_at) VALUES (?, ?, 'email_verify', ?, ?)`,
-        ).run(
+        )
+        .run(
           generateToken(16),
           id,
           hashCode(verifyCode),
           toSqliteDateTime(new Date(Date.now() + 15 * 60 * 1000)),
         );
-      })();
       await sendEmailVerificationCode(email.toLowerCase(), verifyCode);
     } catch (err) {
       // Отправка не удалась — аккаунт создан, код можно запросить из профиля
@@ -124,9 +132,9 @@ export async function POST(req: NextRequest) {
 
     // createdAt берём из БД (datetime('now')), а не из системных часов процесса —
     // чтобы ответ совпадал со значением, которое вернут /api/auth/me и /api/auth/login
-    const storedUser = db
+    const storedUser = (await db
       .prepare("SELECT created_at FROM users WHERE id = ?")
-      .get(id) as { created_at: string } | undefined;
+      .get(id)) as { created_at: string } | undefined;
 
     return apiOk({
       id,

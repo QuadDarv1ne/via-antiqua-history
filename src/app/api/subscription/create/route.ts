@@ -15,15 +15,15 @@ const RATE_LIMIT = { windowMs: 15 * 60 * 1000, max: 5 };
  * срок действия, который был назначен при создании платежа.
  */
 async function previousPaymentResponse(
-  db: ReturnType<typeof getDb>,
+  db: Awaited<ReturnType<typeof getDb>>,
   paymentId: string,
   fallbackExpiresAt: string,
 ): Promise<Response> {
-  const prev = db
+  const prev = (await db
     .prepare(
       "SELECT id, amount, sbp_phone, sbp_qr_data, created_at FROM payments WHERE id = ?",
     )
-    .get(paymentId) as
+    .get(paymentId)) as
     | {
         id: string;
         amount: number;
@@ -81,33 +81,31 @@ export async function POST(_request: NextRequest) {
       return rateLimitResponse(rl.resetMs);
     }
 
-    const db = getDb();
+    const db = await getDb();
     const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
 
     // Просроченные 'active' помечаем 'expired' до проверки «уже есть
     // активная подписка»: иначе старая истёкшая подписка вечно блокировала
     // бы покупку новой
-    expireSubscriptions();
+    await expireSubscriptions();
 
     // Очищаем зависшие незавершённые платежи старше 30 минут.
     // НЕ используем статус 'expired': CHECK-ограничение таблицы payments
-    // допускает только ('pending','paid','failed','refunded') — иначе транзакция упадёт с SQLITE_CONSTRAINT и подписку нельзя будет купить.
-    db.transaction(() => {
-      db.prepare(
-        `
-        UPDATE payments SET status = 'failed', updated_at = datetime('now')
-        WHERE user_id = ? AND status = 'pending' AND created_at <= datetime('now', '-30 minutes')
-      `,
-      ).run(session.userId);
-      db.prepare(
-        `
-        UPDATE subscriptions SET status = 'cancelled', updated_at = datetime('now')
-        WHERE user_id = ? AND status = 'pending' AND payment_id IN (
-          SELECT id FROM payments WHERE status = 'failed' AND user_id = ?
-        )
-      `,
-      ).run(session.userId, session.userId);
-    })();
+    // допускает только ('pending','paid','failed','refunded') — иначе UPDATE упадёт с SQLITE_CONSTRAINT и подписку нельзя будет купить.
+    await db.prepare(
+      `
+      UPDATE payments SET status = 'failed', updated_at = datetime('now')
+      WHERE user_id = ? AND status = 'pending' AND created_at <= datetime('now', '-30 minutes')
+    `,
+    ).run(session.userId);
+    await db.prepare(
+      `
+      UPDATE subscriptions SET status = 'cancelled', updated_at = datetime('now')
+      WHERE user_id = ? AND status = 'pending' AND payment_id IN (
+        SELECT id FROM payments WHERE status = 'failed' AND user_id = ?
+      )
+    `,
+    ).run(session.userId, session.userId);
 
     const paymentId = randomUUID();
     // Единый источник цены — константа SUBSCRIPTION_PRICE (она же показывается в UI),
@@ -131,64 +129,65 @@ export async function POST(_request: NextRequest) {
       paymentId,
     });
 
-    // «Проверка активной подписки + отсутствия pending + вставка платежа и
-    // подписки» — атомарно: защищает от гонки двух параллельных create
-    // (два QR, две оплаты) и от активации вебхуком/confirm между проверкой
-    // и вставкой (иначе пользователь оплатил бы подписку, которую вебхук
-    // затем пометил бы 'cancelled' — оплата без доступа)
-    const result = db.transaction(
-      (): {
-        status: 'active' | 'pending' | 'created'
-        paymentId: string
-        subId: string | null
-      } => {
-        const activeNow = db
-          .prepare(
-            `
-        SELECT id FROM subscriptions
-        WHERE user_id = ? AND status = 'active' AND expires_at > datetime('now')
-        LIMIT 1
-      `,
-          )
-          .get(session.userId);
+    // Проверка активной подписки и свежего pending-платежа перед вставкой
+    // платежа и подписки. Прежняя синхронная транзакция заменена
+    // последовательными await'ами; защита от гонок — CAS-условия на стороне
+    // записей: вебхук/confirm активируют подписку только условием
+    // WHERE status = 'pending' AND payment_id = ?, а при уже активной другой
+    // подписке гасят новую в 'cancelled' (см. webhook/fastpay), поэтому две
+    // подписки не смогут стать активными одновременно. Повторный create
+    // при незавершённом pending-платеже возвращает его QR вместо нового
+    let result: {
+      status: 'active' | 'pending' | 'created'
+      paymentId: string
+      subId: string | null
+    };
 
-        if (activeNow) {
-          return { status: 'active', paymentId: '', subId: null }
-        }
+    const activeNow = (await db
+      .prepare(
+        `
+      SELECT id FROM subscriptions
+      WHERE user_id = ? AND status = 'active' AND expires_at > datetime('now')
+      LIMIT 1
+    `,
+      )
+      .get(session.userId)) as { id: string } | undefined;
 
-        const stillPending = db
-          .prepare(
-            `
-        SELECT id FROM payments
-        WHERE user_id = ? AND status = 'pending' AND created_at > datetime('now', '-30 minutes')
-        LIMIT 1
-      `,
-          )
-          .get(session.userId) as { id: string } | undefined;
-
-        if (stillPending) {
-          return { status: 'pending', paymentId: stillPending.id, subId: null }
-        }
-
-        db.prepare(
+    if (activeNow) {
+      result = { status: 'active', paymentId: '', subId: null }
+    } else {
+      const stillPending = (await db
+        .prepare(
           `
-        INSERT INTO payments (id, user_id, amount, currency, status, payment_method, sbp_phone, sbp_qr_data)
-        VALUES (?, ?, ?, ?, 'pending', 'sbp', ?, ?)
-      `,
+      SELECT id FROM payments
+      WHERE user_id = ? AND status = 'pending' AND created_at > datetime('now', '-30 minutes')
+      LIMIT 1
+    `,
+        )
+        .get(session.userId)) as { id: string } | undefined;
+
+      if (stillPending) {
+        result = { status: 'pending', paymentId: stillPending.id, subId: null }
+      } else {
+        await db.prepare(
+          `
+      INSERT INTO payments (id, user_id, amount, currency, status, payment_method, sbp_phone, sbp_qr_data)
+      VALUES (?, ?, ?, ?, 'pending', 'sbp', ?, ?)
+    `,
         ).run(paymentId, session.userId, amount, "RUB", phone, sbpQrData);
 
         const subId = randomUUID();
 
-        db.prepare(
+        await db.prepare(
           `
-        INSERT INTO subscriptions (id, user_id, status, payment_id, amount, started_at, expires_at)
-        VALUES (?, ?, 'pending', ?, ?, datetime('now'), datetime('now', '+30 days'))
-      `,
+      INSERT INTO subscriptions (id, user_id, status, payment_id, amount, started_at, expires_at)
+      VALUES (?, ?, 'pending', ?, ?, datetime('now'), datetime('now', '+30 days'))
+    `,
         ).run(subId, session.userId, paymentId, amount);
 
-        return { status: 'created', paymentId, subId }
-      },
-    )()
+        result = { status: 'created', paymentId, subId }
+      }
+    }
 
     if (result.status === 'active') {
       return apiError("У вас уже есть активная подписка", 400)

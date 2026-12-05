@@ -69,8 +69,8 @@ export async function GET(_req: NextRequest) {
       return rateLimitResponse(rl.resetMs);
     }
 
-    const db = getDb();
-    const rawRows = db
+    const db = await getDb();
+    const rawRows = await db
       .prepare(
         "SELECT * FROM bookmarks WHERE user_id = ? ORDER BY created_at DESC",
       )
@@ -144,7 +144,7 @@ export async function POST(req: NextRequest) {
       return apiError("Некорректные данные", 400);
     }
 
-    const db = getDb();
+    const db = await getDb();
     const upsert = db.prepare(`
       INSERT INTO bookmarks (id, user_id, type, title, subtitle, href, region)
       VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -156,19 +156,20 @@ export async function POST(req: NextRequest) {
         region = excluded.region
     `);
 
-    db.transaction(() => {
-      for (const item of items) {
-        upsert.run(
-          item.id,
-          session.userId,
-          item.type,
-          item.title,
-          item.subtitle,
-          item.href,
-          item.region,
-        );
-      }
-    })();
+    // Прежняя транзакция заменена последовательными await'ами: upsert
+    // идемпотентен по ключу (user_id, id) — ON CONFLICT DO UPDATE, поэтому
+    // частичный порядок вставок не ломает итоговое состояние списка
+    for (const item of items) {
+      await upsert.run(
+        item.id,
+        session.userId,
+        item.type,
+        item.title,
+        item.subtitle,
+        item.href,
+        item.region,
+      );
+    }
 
     return apiOk({ upserted: items.length });
   } catch (err) {
@@ -211,8 +212,8 @@ export async function DELETE(req: NextRequest) {
     const normalizedIds = (ids as string[]).map((id) => id.slice(0, 100));
     const placeholders = normalizedIds.map(() => "?").join(", ");
 
-    const db = getDb();
-    const result = db
+    const db = await getDb();
+    const result = await db
       .prepare(
         `DELETE FROM bookmarks WHERE user_id = ? AND id IN (${placeholders})`,
       )

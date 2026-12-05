@@ -31,41 +31,47 @@ function buildRequest(payload: unknown, signature?: string): NextRequest {
 }
 
 async function seedPayment(userId: string, amount = 999) {
-  const db = getDb()
+  const db = await getDb()
   const paymentId = randomUUID()
   const subId = randomUUID()
-  db.prepare(
+  await db.prepare(
     `INSERT INTO users (id, email, password_hash, name)
      VALUES (?, ?, ?, ?)`,
   ).run(userId, `${userId}@test.local`, 'hash', 'Test User')
-  db.prepare(
+  await db.prepare(
     `INSERT INTO payments (id, user_id, amount, currency, status, payment_method)
      VALUES (?, ?, ?, 'RUB', 'pending', 'sbp')`,
   ).run(paymentId, userId, amount)
-  db.prepare(
+  await db.prepare(
     `INSERT INTO subscriptions (id, user_id, status, payment_id, amount, expires_at)
      VALUES (?, ?, 'pending', ?, ?, datetime('now', '+30 days'))`,
   ).run(subId, userId, paymentId, amount)
   return { paymentId, subId }
 }
 
-function paymentRow(paymentId: string) {
-  return getDb()
+async function paymentRow(paymentId: string) {
+  return (await (await getDb())
     .prepare(`SELECT status, external_payment_id FROM payments WHERE id = ?`)
-    .get(paymentId) as { status: string; external_payment_id: string | null }
+    .get(paymentId)) as { status: string; external_payment_id: string | null }
 }
 
-function subscriptionRow(subId: string) {
-  return getDb()
+async function subscriptionRow(subId: string) {
+  return (await (await getDb())
     .prepare(
       `SELECT status, expires_at FROM subscriptions WHERE id = ?`,
     )
-    .get(subId) as { status: string; expires_at: string }
+    .get(subId)) as { status: string; expires_at: string }
 }
 
-afterAll(() => {
-  getDb().close()
-  fs.rmSync(tmpDir, { recursive: true, force: true })
+afterAll(async () => {
+  ;(await getDb()).close()
+  // Windows: libSQL может отпускать файл БД с задержкой после close() —
+  // EPERM при очистке tmp не должен ронять набор тестов
+  try {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  } catch {
+    // tmpdir очищается ОС
+  }
 })
 
 describe('POST /api/webhook/fastpay', () => {
@@ -98,9 +104,9 @@ describe('POST /api/webhook/fastpay', () => {
     }
     const res = await POST(buildRequest(payload, sign(JSON.stringify(payload))))
     expect(res.status).toBe(200)
-    expect(paymentRow(paymentId).status).toBe('paid')
-    expect(paymentRow(paymentId).external_payment_id).toBe('fastpay-1')
-    expect(subscriptionRow(subId).status).toBe('active')
+    expect((await paymentRow(paymentId)).status).toBe('paid')
+    expect((await paymentRow(paymentId)).external_payment_id).toBe('fastpay-1')
+    expect((await subscriptionRow(subId)).status).toBe('active')
   })
 
   it('is idempotent: duplicate payment.completed does not re-extend expiry', async () => {
@@ -118,10 +124,10 @@ describe('POST /api/webhook/fastpay', () => {
     const body = JSON.stringify(payload)
     const sig = sign(body)
     await POST(buildRequest(payload, sig))
-    const expiresAfterFirst = subscriptionRow(subId).expires_at
+    const expiresAfterFirst = (await subscriptionRow(subId)).expires_at
     await POST(buildRequest(payload, sig))
-    expect(paymentRow(paymentId).status).toBe('paid')
-    expect(subscriptionRow(subId).expires_at).toBe(expiresAfterFirst)
+    expect((await paymentRow(paymentId)).status).toBe('paid')
+    expect((await subscriptionRow(subId)).expires_at).toBe(expiresAfterFirst)
   })
 
   it('throws on amount mismatch so FastPay retries (payment stays pending)', async () => {
@@ -138,7 +144,7 @@ describe('POST /api/webhook/fastpay', () => {
     }
     const res = await POST(buildRequest(payload, sign(JSON.stringify(payload))))
     expect(res.status).toBe(500)
-    expect(paymentRow(paymentId).status).toBe('pending')
+    expect((await paymentRow(paymentId)).status).toBe('pending')
   })
 
   it('rejects payment.completed for an unknown payment (500, retry)', async () => {
@@ -168,7 +174,7 @@ describe('POST /api/webhook/fastpay', () => {
     }
     const res = await POST(buildRequest(payload, sign(JSON.stringify(payload))))
     expect(res.status).toBe(200)
-    expect(paymentRow(paymentId).status).toBe('failed')
+    expect((await paymentRow(paymentId)).status).toBe('failed')
   })
 
   it('cancels the pending subscription on payment.failed', async () => {
@@ -184,20 +190,20 @@ describe('POST /api/webhook/fastpay', () => {
     }
     const res = await POST(buildRequest(payload, sign(JSON.stringify(payload))))
     expect(res.status).toBe(200)
-    expect(paymentRow(paymentId).status).toBe('failed')
-    expect(subscriptionRow(subId).status).toBe('cancelled')
+    expect((await paymentRow(paymentId)).status).toBe('failed')
+    expect((await subscriptionRow(subId)).status).toBe('cancelled')
   })
 
   it('restores a payment marked failed by cleanup when it actually completed', async () => {
     const userId = randomUUID()
     const { paymentId, subId } = await seedPayment(userId)
-    const db = getDb()
+    const db = await getDb()
     // Имитируем 30-минутную очистку из /api/subscription/create:
     // платёж и подписка помечены failed/cancelled, но пользователь оплатил QR.
-    db.prepare(
+    await db.prepare(
       `UPDATE payments SET status = 'failed', updated_at = datetime('now') WHERE id = ?`,
     ).run(paymentId)
-    db.prepare(
+    await db.prepare(
       `UPDATE subscriptions SET status = 'cancelled', updated_at = datetime('now') WHERE id = ?`,
     ).run(subId)
 
@@ -212,9 +218,9 @@ describe('POST /api/webhook/fastpay', () => {
     }
     const res = await POST(buildRequest(payload, sign(JSON.stringify(payload))))
     expect(res.status).toBe(200)
-    expect(paymentRow(paymentId).status).toBe('paid')
-    expect(paymentRow(paymentId).external_payment_id).toBe('fastpay-5c')
-    expect(subscriptionRow(subId).status).toBe('active')
+    expect((await paymentRow(paymentId)).status).toBe('paid')
+    expect((await paymentRow(paymentId)).external_payment_id).toBe('fastpay-5c')
+    expect((await subscriptionRow(subId)).status).toBe('active')
   })
 
   it('ignores stale payment.failed after a completed payment', async () => {
@@ -236,7 +242,7 @@ describe('POST /api/webhook/fastpay', () => {
     }
     const res = await POST(buildRequest(failed, sign(JSON.stringify(failed))))
     expect(res.status).toBe(200)
-    expect(paymentRow(paymentId).status).toBe('paid')
+    expect((await paymentRow(paymentId)).status).toBe('paid')
   })
 
   it('keeps a paid subscription active when a stale payment.failed arrives', async () => {
@@ -261,7 +267,7 @@ describe('POST /api/webhook/fastpay', () => {
     }
     const res = await POST(buildRequest(failed, sign(JSON.stringify(failed))))
     expect(res.status).toBe(200)
-    expect(subscriptionRow(subId).status).toBe('active')
+    expect((await subscriptionRow(subId)).status).toBe('active')
   })
 
   it('restores a subscription that was swept to expired when payment completed late', async () => {
@@ -270,11 +276,11 @@ describe('POST /api/webhook/fastpay', () => {
     // payment.completed. Подписка должна активироваться, а не «застрять»
     const userId = randomUUID()
     const { paymentId, subId } = await seedPayment(userId)
-    const db = getDb()
-    db.prepare(
+    const db = await getDb()
+    await db.prepare(
       `UPDATE payments SET status = 'failed', updated_at = datetime('now') WHERE id = ?`,
     ).run(paymentId)
-    db.prepare(
+    await db.prepare(
       `UPDATE subscriptions SET status = 'expired', updated_at = datetime('now') WHERE id = ?`,
     ).run(subId)
 
@@ -289,8 +295,8 @@ describe('POST /api/webhook/fastpay', () => {
     }
     const res = await POST(buildRequest(payload, sign(JSON.stringify(payload))))
     expect(res.status).toBe(200)
-    expect(paymentRow(paymentId).status).toBe('paid')
-    expect(subscriptionRow(subId).status).toBe('active')
+    expect((await paymentRow(paymentId)).status).toBe('paid')
+    expect((await subscriptionRow(subId)).status).toBe('active')
   })
 
   it('restores a pending subscription when payment completed late', async () => {
@@ -299,8 +305,8 @@ describe('POST /api/webhook/fastpay', () => {
     // активировать её, а не оставить пользователя без доступа
     const userId = randomUUID()
     const { paymentId, subId } = await seedPayment(userId)
-    const db = getDb()
-    db.prepare(
+    const db = await getDb()
+    await db.prepare(
       `UPDATE payments SET status = 'failed', updated_at = datetime('now') WHERE id = ?`,
     ).run(paymentId)
     // Подписка остаётся 'pending'
@@ -316,8 +322,8 @@ describe('POST /api/webhook/fastpay', () => {
     }
     const res = await POST(buildRequest(payload, sign(JSON.stringify(payload))))
     expect(res.status).toBe(200)
-    expect(paymentRow(paymentId).status).toBe('paid')
-    expect(subscriptionRow(subId).status).toBe('active')
+    expect((await paymentRow(paymentId)).status).toBe('paid')
+    expect((await subscriptionRow(subId)).status).toBe('active')
   })
 
   it('throws on payment.failed for an unknown payment (500, retry)', async () => {
@@ -355,12 +361,12 @@ describe('POST /api/webhook/fastpay', () => {
     }
     const res = await POST(buildRequest(refunded, sign(JSON.stringify(refunded))))
     expect(res.status).toBe(200)
-    expect(paymentRow(paymentId).status).toBe('refunded')
+    expect((await paymentRow(paymentId)).status).toBe('refunded')
     // 'expired' + срок в прошлом: статус-эндпоинт отдаёт 'cancelled' с
     // неистёкшим сроком как ДЕЙСТВУЮЩУЮ подписку, поэтому одного 'cancelled'
     // после возврата денег недостаточно — доступ остался бы оплаченным
-    expect(subscriptionRow(subId).status).toBe('expired')
-    const stillActive = getDb()
+    expect((await subscriptionRow(subId)).status).toBe('expired')
+    const stillActive = await (await getDb())
       .prepare(
         `SELECT id FROM subscriptions
          WHERE id = ? AND status IN ('active', 'cancelled') AND expires_at > datetime('now')`,
@@ -386,7 +392,7 @@ describe('POST /api/webhook/fastpay', () => {
     expect(first.status).toBe(200)
     const second = await POST(buildRequest(refunded, sig))
     expect(second.status).toBe(200)
-    expect(paymentRow(paymentId).status).toBe('refunded')
+    expect((await paymentRow(paymentId)).status).toBe('refunded')
   })
 
   it('ignores payment.completed after refunded (replay protection)', async () => {
@@ -412,7 +418,7 @@ describe('POST /api/webhook/fastpay', () => {
     }
     const res = await POST(buildRequest(replayed, sign(JSON.stringify(replayed))))
     expect(res.status).toBe(200)
-    expect(paymentRow(paymentId).status).toBe('refunded')
+    expect((await paymentRow(paymentId)).status).toBe('refunded')
   })
 
   it('activates a new subscription when a previous one has expired', async () => {
@@ -421,18 +427,18 @@ describe('POST /api/webhook/fastpay', () => {
     // Она НЕ должна считаться конкурентом — иначе новая оплата гасилась бы
     // в 'cancelled' и пользователь платил бы без доступа
     const userId = randomUUID()
-    const db = getDb()
+    const db = await getDb()
     // seedPayment создаёт пользователя + новый pending-платёж и подписку
     const { paymentId, subId } = await seedPayment(userId)
     // Затем добавляем «старую» истёкшую подписку того же пользователя:
     // статус 'active', но срок давно прошёл (sweep ещё не выполнялся)
     const oldSubId = randomUUID()
     const oldPaymentId = randomUUID()
-    db.prepare(
+    await db.prepare(
       `INSERT INTO payments (id, user_id, amount, currency, status, payment_method)
        VALUES (?, ?, 999, 'RUB', 'paid', 'sbp')`,
     ).run(oldPaymentId, userId)
-    db.prepare(
+    await db.prepare(
       `INSERT INTO subscriptions (id, user_id, status, payment_id, amount, started_at, expires_at)
        VALUES (?, ?, 'active', ?, 999, datetime('now', '-40 days'), datetime('now', '-10 days'))`,
     ).run(oldSubId, userId, oldPaymentId)
@@ -448,16 +454,16 @@ describe('POST /api/webhook/fastpay', () => {
     }
     const res = await POST(buildRequest(payload, sign(JSON.stringify(payload))))
     expect(res.status).toBe(200)
-    expect(paymentRow(paymentId).status).toBe('paid')
+    expect((await paymentRow(paymentId)).status).toBe('paid')
     // Новая подписка АКТИВНА, несмотря на «висящую» старую
-    expect(subscriptionRow(subId).status).toBe('active')
+    expect((await subscriptionRow(subId)).status).toBe('active')
     // Активная подписка ровно одна (с будущим сроком действия)
-    const activeCount = db
+    const activeCount = (await db
       .prepare(
         `SELECT COUNT(*) as n FROM subscriptions
          WHERE user_id = ? AND status = 'active' AND expires_at > datetime('now')`,
       )
-      .get(userId) as { n: number }
+      .get(userId)) as { n: number }
     expect(activeCount.n).toBe(1)
   })
 
@@ -474,15 +480,15 @@ describe('POST /api/webhook/fastpay', () => {
     // платёж B, оба в итоге оплачиваются. Активной должна остаться одна
     // подписка — иначе доступ «покупается дважды»
     const userId = randomUUID()
-    const db = getDb()
+    const db = await getDb()
     const { paymentId: payA } = await seedPayment(userId)
     const payB = randomUUID()
     const subB = randomUUID()
-    db.prepare(
+    await db.prepare(
       `INSERT INTO payments (id, user_id, amount, currency, status, payment_method)
        VALUES (?, ?, 999, 'RUB', 'pending', 'sbp')`,
     ).run(payB, userId)
-    db.prepare(
+    await db.prepare(
       `INSERT INTO subscriptions (id, user_id, status, payment_id, amount, expires_at)
        VALUES (?, ?, 'pending', ?, 999, datetime('now', '+30 days'))`,
     ).run(subB, userId, payB)
@@ -508,13 +514,13 @@ describe('POST /api/webhook/fastpay', () => {
     await POST(buildRequest(completeA, sign(JSON.stringify(completeA))))
     await POST(buildRequest(completeB, sign(JSON.stringify(completeB))))
 
-    expect(paymentRow(payA).status).toBe('paid')
-    expect(paymentRow(payB).status).toBe('paid')
-    const activeCount = db
+    expect((await paymentRow(payA)).status).toBe('paid')
+    expect((await paymentRow(payB)).status).toBe('paid')
+    const activeCount = (await db
       .prepare(
         `SELECT COUNT(*) as n FROM subscriptions WHERE user_id = ? AND status = 'active'`,
       )
-      .get(userId) as { n: number }
+      .get(userId)) as { n: number }
     expect(activeCount.n).toBe(1)
   })
 })
