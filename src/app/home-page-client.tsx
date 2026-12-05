@@ -287,6 +287,7 @@ export default function HomePageClient({
         </main>
         <Footer />
         <BookmarksFloatingButtonWithDialog />
+        <AiCuratorChatLazy />
       </div>
     </>
   );
@@ -302,3 +303,9 @@ const BookmarksFloatingButtonWithDialog = React.memo(function BookmarksFloatingB
     </>
   );
 })
+
+const AiCuratorChatLazy = dynamic(
+  () =>
+    import("@/components/site/ai-curator-chat").then((m) => m.AiCuratorChat),
+  { ssr: false },
+);
