@@ -1,7 +1,9 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  output: "standalone",
+  // standalone — для VM-деплоя (Amvera, Docker). На Netlify сборку ведёт
+  // OpenNext adapter: standalone ему не нужен, отключаем по env платформы.
+  output: process.env.NETLIFY || process.env.NETLIFY_DEV ? undefined : "standalone",
   reactStrictMode: true,
   poweredByHeader: false,
   compress: true,

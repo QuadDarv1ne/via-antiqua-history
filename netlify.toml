@@ -1,0 +1,31 @@
+# Конфигурация деплоя via-antiqua-history на Netlify (https://netlify.com).
+# Next.js распознаётся автоматически: OpenNext adapter ставит SSR /
+# Route Handlers на Netlify Functions без явных плагинов.
+# Переменные окружения задаются в дашборде (Site settings → Environment
+# variables): TURSO_DATABASE_URL, TURSO_AUTH_TOKEN, JWT_SECRET,
+# NEXT_PUBLIC_SITE_URL и опционально SELECTEL_AI_API_KEY (ИИ-куратор).
+
+[build]
+  # Схема Turso применяется до сборки: скрипт идемпотентен (IF NOT EXISTS)
+  # и сам пропускается без TURSO_DATABASE_URL (локальные preview-сборки).
+  command = "npm run db:turso:migrate && npm run build"
+  publish = ".next"
+
+[build.environment]
+  NODE_VERSION = "22"
+  # Триггер для next.config.ts: отключает output:"standalone" (Netlify
+  # использует собственный adapter, standalone-выпуск не нужен).
+  NETLIFY = "true"
+
+# Статика шрифтов и логотипа неизменяема — кэш на год.
+# Заголовки из next.config.ts на Netlify применяются только к функциям,
+# поэтому для статики дублируем их здесь.
+[[headers]]
+  for = "/fonts/*"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"
+
+[[headers]]
+  for = "/img/*"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"
