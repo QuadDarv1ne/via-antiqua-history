@@ -119,14 +119,26 @@ describe("POST /api/ai/chat", () => {
     expect(res.status).toBe(400);
   });
 
-  it("503 без LLM_API_KEY", async () => {
+  it("работает без LLM_API_KEY — fallback на keyless-Pollinations", async () => {
     const prev = process.env.LLM_API_KEY;
+    const prevSelectel = process.env.SELECTEL_AI_API_KEY;
     delete process.env.LLM_API_KEY;
+    delete process.env.SELECTEL_AI_API_KEY;
+    createChatCompletionMock.mockResolvedValueOnce({
+      content: "Ответ через Pollinations",
+      model: "pollinations/openai",
+    });
     try {
       const res = await authed({ message: "Привет" });
-      expect(res.status).toBe(503);
+      expect(res.status).toBe(200);
+      const json = await res.json();
+      expect(json.ok).toBe(true);
+      expect(json.data.model).toBe("pollinations/openai");
     } finally {
       if (prev !== undefined) process.env.LLM_API_KEY = prev;
+      if (prevSelectel !== undefined) process.env.SELECTEL_AI_API_KEY = prevSelectel;
+      createChatCompletionMock.mockClear();
+      clearRateLimitStore();
     }
   });
 
@@ -192,10 +204,10 @@ describe("POST /api/ai/chat", () => {
     }
   });
 
-  it("503 при ошибке роутера", async () => {
+  it("503 когда все провайдеры недоступны", async () => {
     process.env.LLM_API_KEY = "test-key";
     createChatCompletionMock.mockRejectedValueOnce(
-      new Error("Selectel AI Router error 500: boom"),
+      new Error("ИИ-провайдеры недоступны, попробуйте позже"),
     );
     try {
       const res = await authed({ message: "Привет" });
