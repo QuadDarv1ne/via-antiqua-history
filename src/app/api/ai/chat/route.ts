@@ -6,6 +6,7 @@ import { getClientIp } from "@/lib/auth/get-ip";
 import { readJsonBody } from "@/lib/auth/request";
 import {
   createChatCompletion,
+  createChatStream,
   type ChatMessage,
 } from "@/lib/ai/selectel";
 import {
@@ -68,6 +69,60 @@ export async function POST(req: NextRequest) {
     }
 
     const history = sanitizeHistory(body?.history);
+
+    // SSE-стриминг: клиент (новый чат) запрашивает text/event-stream и
+    // получает ответ по мере генерации; JSON-ветка оставлена для
+    // совместимости (старые клиенты, тесты)
+    const wantsStream = (req.headers.get("accept") || "").includes(
+      "text/event-stream",
+    );
+
+    if (wantsStream) {
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          const send = (event: string, data: unknown) => {
+            controller.enqueue(
+              encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`),
+            );
+          };
+          try {
+            const result = await createChatStream(
+              [
+                { role: "system", content: CURATOR_SYSTEM_PROMPT },
+                ...history,
+                { role: "user", content: message },
+              ],
+              (chunk) => send("chunk", { text: chunk }),
+              { maxTokens: MAX_TOKENS, signal: req.signal },
+            );
+            send("done", { model: result.model });
+          } catch (err) {
+            console.error("AI chat stream error:", err);
+            const text = err instanceof Error ? err.message : "";
+            let message = "ИИ-куратор временно недоступен";
+            if (text.includes("Таймаут")) {
+              message = "ИИ не успел ответить, попробуйте ещё раз";
+            } else if (text.includes("отменён")) {
+              message = "Запрос отменён";
+            }
+            send("error", { error: message });
+          } finally {
+            controller.close();
+          }
+        },
+        // Отмена клиентом: req.signal уже прерывает fetch к провайдеру
+      });
+
+      return new Response(stream, {
+        headers: {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+          Connection: "keep-alive",
+          "X-Accel-Buffering": "no",
+        },
+      });
+    }
 
     const completion = await createChatCompletion(
       [

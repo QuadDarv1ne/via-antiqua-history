@@ -10,6 +10,8 @@ const MAX_MESSAGE_LENGTH = 2000;
 export type AiChatRole = "user" | "assistant";
 
 export type AiChatMessage = {
+  /** Стабильный ключ для React-рендера; генерируется клиентом при создании. */
+  id: string;
   role: AiChatRole;
   content: string;
   /** Модель, сгенерировавшая ответ (только для assistant). */
@@ -20,6 +22,7 @@ export type AiChatMessage = {
 function sanitizeMessages(raw: unknown): AiChatMessage[] {
   if (!Array.isArray(raw)) return [];
   const messages: AiChatMessage[] = [];
+  let counter = 0;
   for (const item of raw.slice(-MAX_STORED_MESSAGES)) {
     if (typeof item !== "object" || item === null || Array.isArray(item)) {
       continue;
@@ -28,7 +31,12 @@ function sanitizeMessages(raw: unknown): AiChatMessage[] {
     const role = m.role === "user" || m.role === "assistant" ? m.role : null;
     const content = typeof m.content === "string" ? m.content : "";
     if (!role || !content.trim()) continue;
-    const message: AiChatMessage = { role, content: content.slice(0, MAX_MESSAGE_LENGTH) };
+    const message: AiChatMessage = {
+      // Старые записи без id получают сгенерированный ключ
+      id: typeof m.id === "string" && m.id ? m.id : `m-${++counter}`,
+      role,
+      content: content.slice(0, MAX_MESSAGE_LENGTH),
+    };
     if (typeof m.model === "string" && m.model) {
       message.model = m.model;
     }

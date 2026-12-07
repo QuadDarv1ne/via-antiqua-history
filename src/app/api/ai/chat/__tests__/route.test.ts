@@ -34,8 +34,9 @@ vi.mock("next/headers", () => ({
 }));
 
 // Мок Selectel-клиента: сетевой вызов в юнит-тестах недопустим
-const { createChatCompletionMock } = vi.hoisted(() => ({
+const { createChatCompletionMock, createChatStreamMock } = vi.hoisted(() => ({
   createChatCompletionMock: vi.fn(),
+  createChatStreamMock: vi.fn(),
 }));
 
 vi.mock("@/lib/ai/selectel", async (importOriginal) => {
@@ -43,6 +44,7 @@ vi.mock("@/lib/ai/selectel", async (importOriginal) => {
   return {
     ...actual,
     createChatCompletion: createChatCompletionMock,
+    createChatStream: createChatStreamMock,
   };
 });
 
@@ -239,5 +241,88 @@ describe("POST /api/ai/chat", () => {
       createChatCompletionMock.mockClear();
       clearRateLimitStore();
     }
+  });
+
+  describe("SSE-стриминг (Accept: text/event-stream)", () => {
+    function streamRequest(body: unknown): NextRequest {
+      return new NextRequest("http://localhost/api/ai/chat", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+        },
+        body: JSON.stringify(body),
+      });
+    }
+
+    async function readSse(res: Response): Promise<string> {
+      return res.text();
+    }
+
+    it("стримит chunk-события и завершается done с моделью", async () => {
+      process.env.LLM_API_KEY = "test-key";
+      // Мок стрим-функции: вызывает колбэк на каждый «чанк» модели
+      createChatStreamMock.mockImplementationOnce(
+        async (
+          _messages: unknown,
+          onChunk: (chunk: string) => void,
+        ) => {
+          onChunk("Древняя ");
+          onChunk("Греция — начало пути.");
+          return { content: "Древняя Греция — начало пути.", model: "z-ai/glm-5.3-flash" };
+        },
+      );
+      try {
+        await loginAs();
+        const res = await POST(
+          streamRequest({ message: "Что посмотреть новичку?" }),
+        );
+        expect(res.status).toBe(200);
+        expect(res.headers.get("content-type")).toContain("text/event-stream");
+
+        const body = await readSse(res);
+        expect(body).toContain('event: chunk');
+        expect(body).toContain("Древняя ");
+        expect(body).toContain('event: done');
+        expect(body).toContain("z-ai/glm-5.3-flash");
+
+        const call = createChatStreamMock.mock.calls[0];
+        const messages = call[0] as Array<{ role: string; content: string }>;
+        expect(messages[0].role).toBe("system");
+        expect(messages[messages.length - 1].content).toBe(
+          "Что посмотреть новичку?",
+        );
+      } finally {
+        delete process.env.LLM_API_KEY;
+        createChatStreamMock.mockClear();
+        clearRateLimitStore();
+      }
+    });
+
+    it("отдаёт ошибку через event: error при сбое провайдера", async () => {
+      process.env.LLM_API_KEY = "test-key";
+      createChatStreamMock.mockRejectedValueOnce(
+        new Error("ИИ-провайдеры недоступны, попробуйте позже"),
+      );
+      try {
+        await loginAs();
+        const res = await POST(streamRequest({ message: "Привет" }));
+        expect(res.status).toBe(200); // стрим открыт, ошибка внутри события
+
+        const body = await readSse(res);
+        expect(body).toContain('event: error');
+        expect(body).toContain("ИИ-куратор временно недоступен");
+      } finally {
+        delete process.env.LLM_API_KEY;
+        createChatStreamMock.mockClear();
+        clearRateLimitStore();
+      }
+    });
+
+    it("401 без сессии и до открытия стрима", async () => {
+      cookieStore.clear();
+      const res = await POST(streamRequest({ message: "Привет" }));
+      expect(res.status).toBe(401);
+    });
   });
 });
