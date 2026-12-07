@@ -7,8 +7,6 @@
 // Без TURSO_DATABASE_URL скрипт просто выходит (локальный режим приложения
 // сам создаёт файловую БД).
 
-import { createClient } from "@libsql/client";
-
 const dryRun = process.argv.includes("--dry-run");
 
 const url = process.env.TURSO_DATABASE_URL;
@@ -18,8 +16,13 @@ if (!url) {
   process.exit(0);
 }
 if (!authToken) {
-  console.error("[turso-migrate] TURSO_AUTH_TOKEN обязателен для remote libSQL URL");
-  process.exit(1);
+  // Netlify/Vercel preview-сборки без секрета: пропускаем миграцию, не роняя
+  // сборку. Схему при первом обращении к БД создаёт initSchema() из db.ts.
+  console.warn(
+    "[turso-migrate] TURSO_AUTH_TOKEN не задан — миграция пропущена " +
+      "(схему создаст приложение при первом обращении к БД)",
+  );
+  process.exit(0);
 }
 
 // Схема повторяет initSchema() из src/lib/auth/db.ts — все выражения
@@ -98,7 +101,7 @@ const STATEMENTS = [
     ON payments(external_payment_id) WHERE external_payment_id IS NOT NULL`,
 ];
 
-const db = createClient({ url, authToken });
+const db = (await import("@libsql/client")).createClient({ url, authToken });
 
 async function main() {
   const before = await db.execute(
