@@ -46,6 +46,9 @@ export interface ChatCompletionResult {
   };
 }
 
+/** Колбэк стриминга: вызывается на каждый инкремент текста ответа. */
+export type StreamChunkCallback = (chunk: string) => void;
+
 export function isLlmConfigured(): boolean {
   // Ключи опциональны: без них чат работает через keyless-Pollinations
   return true;
@@ -60,6 +63,16 @@ interface RawResponse {
   model?: string;
   choices?: RawChoice[];
   usage?: ChatCompletionResult["usage"];
+  error?: { message?: string };
+}
+
+/** Событие SSE-стрима OpenAI-совместимого API. */
+interface RawStreamEvent {
+  model?: string;
+  choices?: Array<{
+    delta?: { role?: string; content?: string | null };
+    finish_reason?: string | null;
+  }>;
   error?: { message?: string };
 }
 
@@ -198,6 +211,167 @@ async function pollinationsRequest(
   } finally {
     clearTimeout(timeout);
     opts.signal?.removeEventListener("abort", onOuterAbort);
+  }
+}
+
+/**
+ * Стриминговый запрос к OpenAI-совместимому провайдеру (SSE).
+ * Вызывает onChunk на каждый инкремент контента, возвращает итог
+ * (полный текст + модель). Работает с тем же fallback-цепочкой,
+ * что и createChatCompletion.
+ */
+export async function createChatStream(
+  messages: ChatMessage[],
+  onChunk: StreamChunkCallback,
+  opts: {
+    temperature?: number;
+    maxTokens?: number;
+    signal?: AbortSignal;
+  } = {},
+): Promise<ChatCompletionResult> {
+  const apiKey = process.env.LLM_API_KEY || process.env.SELECTEL_AI_API_KEY;
+  const errors: string[] = [];
+
+  if (apiKey) {
+    try {
+      return await streamProviderRequest(
+        `${LLM_BASE_URL}/chat/completions`,
+        {
+          Authorization: `Bearer ${apiKey}`,
+        },
+        {
+          model: LLM_MODEL,
+          messages,
+          temperature: opts.temperature ?? 0.6,
+          max_tokens: opts.maxTokens ?? 1024,
+          stream: true,
+        },
+        onChunk,
+        opts.signal,
+      );
+    } catch (err) {
+      errors.push(err instanceof Error ? err.message : String(err));
+      console.warn("[ai] ключевой провайдер недоступен, fallback на Pollinations:", err);
+    }
+  }
+
+  try {
+    return await streamProviderRequest(
+      "https://text.pollinations.ai/openai",
+      {},
+      {
+        model: "openai",
+        messages,
+        temperature: opts.temperature ?? 0.6,
+        max_tokens: opts.maxTokens,
+        referrer: "via-antiqua-history",
+        stream: true,
+      },
+      onChunk,
+      opts.signal,
+    );
+  } catch (err) {
+    errors.push(err instanceof Error ? err.message : String(err));
+    console.error("[ai] все провайдеры недоступны (stream):", errors.join(" | "));
+    throw new Error("ИИ-провайдеры недоступны, попробуйте позже");
+  }
+}
+
+/**
+ * Общий стриминговый запрос: POST с stream:true, парсинг SSE-строки
+ * (data: {...}), инкремент контента через onChunk.
+ */
+async function streamProviderRequest(
+  url: string,
+  headers: Record<string, string>,
+  payload: Record<string, unknown>,
+  onChunk: StreamChunkCallback,
+  outerSignal?: AbortSignal,
+): Promise<ChatCompletionResult> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), CHAT_TIMEOUT_MS);
+  const onOuterAbort = () => controller.abort();
+  outerSignal?.addEventListener("abort", onOuterAbort, { once: true });
+
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...headers,
+      },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new Error(`LLM stream error ${res.status}: ${text.slice(0, 300)}`);
+    }
+    if (!res.body) {
+      throw new Error("LLM stream: пустой body ответа");
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let content = "";
+    let model = "";
+
+    // SSE-строки приходят кусками; буфер аккумулирует незавершённые строки
+    const flushLine = (line: string) => {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("data:")) return;
+      const data = trimmed.slice(5).trim();
+      if (!data || data === "[DONE]") return;
+      try {
+        const parsed = JSON.parse(data) as RawStreamEvent;
+        const delta = parsed.choices?.[0]?.delta?.content;
+        if (typeof delta === "string" && delta.length > 0) {
+          content += delta;
+          onChunk(delta);
+        }
+        if (parsed.model) model = parsed.model;
+        if (parsed.error?.message) {
+          throw new Error(`LLM stream: ${parsed.error.message}`);
+        }
+      } catch (e) {
+        if (e instanceof SyntaxError) return; // неполный JSON — пропускаем
+        throw e;
+      }
+    };
+
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buffer.indexOf("\n")) !== -1) {
+        flushLine(buffer.slice(0, idx));
+        buffer = buffer.slice(idx + 1);
+      }
+    }
+    // Хвост буфера (последняя строка без \n)
+    if (buffer) flushLine(buffer);
+
+    if (content.length === 0) {
+      throw new Error("LLM stream: пустой ответ модели");
+    }
+
+    return {
+      content,
+      model: model || String(payload.model ?? "unknown"),
+    };
+  } catch (err) {
+    if (err instanceof Error && err.name === "AbortError") {
+      throw outerSignal?.aborted
+        ? new Error("Запрос отменён клиентом")
+        : new Error("Таймаут запроса к ИИ (60 c)");
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeout);
+    outerSignal?.removeEventListener("abort", onOuterAbort);
   }
 }
 

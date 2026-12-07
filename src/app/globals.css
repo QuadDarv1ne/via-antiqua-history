@@ -452,6 +452,43 @@ html {
 }
 
 /* ============================================
+   AI chat markdown (ответы куратора)
+   ============================================ */
+.assistant-markdown > :first-child {
+  margin-top: 0;
+}
+.assistant-markdown > :last-child {
+  margin-bottom: 0;
+}
+.assistant-markdown p {
+  margin: 0.5rem 0;
+}
+.assistant-markdown strong {
+  font-weight: 600;
+  color: var(--foreground);
+}
+.assistant-markdown ul,
+.assistant-markdown ol {
+  margin: 0.5rem 0;
+  padding-left: 1.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+.assistant-markdown ul {
+  list-style: disc;
+}
+.assistant-markdown ol {
+  list-style: decimal;
+}
+.assistant-markdown code {
+  font-size: 0.85em;
+  background: var(--muted);
+  border-radius: 0.25rem;
+  padding: 0.1rem 0.3rem;
+}
+
+/* ============================================
    Print Styles
    ============================================ */
 @media print {
@@ -459,6 +496,7 @@ html {
   footer,
   .skip-link,
   .scroll-to-top,
+  .ai-curator-button,
   .bookmarks-floating-button,
   .reading-progress,
   [role="dialog"],

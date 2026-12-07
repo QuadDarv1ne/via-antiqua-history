@@ -18,8 +18,13 @@ describe("ai-chat-storage", () => {
 
   it("saves and loads a valid history", () => {
     const messages: AiChatMessage[] = [
-      { role: "user", content: "Привет!" },
-      { role: "assistant", content: "Здравствуйте!", model: "z-ai/glm-5.3-flash" },
+      { id: "u1", role: "user", content: "Привет!" },
+      {
+        id: "a1",
+        role: "assistant",
+        content: "Здравствуйте!",
+        model: "z-ai/glm-5.3-flash",
+      },
     ];
     saveAiChatHistory(messages);
     expect(loadAiChatHistory()).toEqual(messages);
@@ -59,7 +64,7 @@ describe("ai-chat-storage", () => {
       ],
     });
     expect(loadAiChatHistory()).toEqual([
-      { role: "assistant", content: "ответ" },
+      { id: "m-1", role: "assistant", content: "ответ" },
     ]);
   });
 
@@ -70,33 +75,48 @@ describe("ai-chat-storage", () => {
     expect(loaded?.[0].content.length).toBe(2000);
   });
 
+  it("generates id for legacy messages without it", () => {
+    stored({
+      messages: [
+        { role: "user", content: "старое сообщение" },
+      ],
+    });
+    const loaded = loadAiChatHistory();
+    expect(loaded?.[0].id).toBe("m-1");
+  });
+
   it("keeps only the last 20 messages", () => {
     const messages: AiChatMessage[] = [];
     for (let i = 0; i < 30; i++) {
-      messages.push({ role: i % 2 === 0 ? "user" : "assistant", content: `m${i}` });
+      messages.push({
+        id: `id-${i}`,
+        role: i % 2 === 0 ? "user" : "assistant",
+        content: `m${i}`,
+      });
     }
     saveAiChatHistory(messages);
     const loaded = loadAiChatHistory();
     expect(loaded?.length).toBe(20);
     expect(loaded?.[0].content).toBe("m10");
+    expect(loaded?.[0].id).toBe("id-10");
     expect(loaded?.[19].content).toBe("m29");
   });
 
   it("drops model field when it is missing or invalid", () => {
     stored({
       messages: [
-        { role: "assistant", content: "a", model: "" },
-        { role: "assistant", content: "b", model: 123 },
+        { id: "a1", role: "assistant", content: "a", model: "" },
+        { id: "a2", role: "assistant", content: "b", model: 123 },
       ],
     });
     expect(loadAiChatHistory()).toEqual([
-      { role: "assistant", content: "a" },
-      { role: "assistant", content: "b" },
+      { id: "a1", role: "assistant", content: "a" },
+      { id: "a2", role: "assistant", content: "b" },
     ]);
   });
 
   it("clearAiChatHistory removes the stored history", () => {
-    saveAiChatHistory([{ role: "user", content: "тест" }]);
+    saveAiChatHistory([{ id: "u1", role: "user", content: "тест" }]);
     clearAiChatHistory();
     expect(loadAiChatHistory()).toBeNull();
   });
