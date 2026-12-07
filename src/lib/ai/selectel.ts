@@ -1,13 +1,24 @@
-// Клиент Selectel AI Router (OpenAI-compatible /v1/chat/completions).
-// Модель по умолчанию — лёгкая GLM 5.3 Flash: дешёвая, с поддержкой
-// tool calling и reasoning; для «курирования» по сайту этого достаточно.
-// Актуальные модели и цены: см. selectel-ai.cfg.
+// Универсальный клиент чата с LLM (OpenAI-compatible /v1/chat/completions).
+// Работает с любым провайдером, который реализует этот протокол:
+// - Selectel AI Router (облако, GLM-модели) — по умолчанию;
+// - локальная Ollama (qwen2.5:3b-instruct и др.) — автономный режим
+//   без внешних сервисов (см. docker-compose.ollama.yml);
+// - OpenAI, OpenRouter, vLLM — при необходимости.
+//
+// Переменные окружения:
+//   LLM_BASE_URL  — базовый URL (по умолчанию Selectel AI Router);
+//   LLM_API_KEY   — ключ провайдера. Для Selectel допускается
+//                   SELECTEL_AI_API_KEY (обратная совместимость);
+//   LLM_MODEL     — модель (по умолчанию лёгкая z-ai/glm-5.3-flash).
+//
+// Актуальные модели и цены Selectel: см. selectel-ai.cfg.
 
-export const SELECTEL_AI_BASE_URL =
-  process.env.SELECTEL_AI_BASE_URL || "https://api.selectel.ru/aig/v1";
+export const LLM_BASE_URL = (
+  process.env.LLM_BASE_URL || "https://api.selectel.ru/aig/v1"
+).replace(/\/+$/, "");
 
-export const SELECTEL_AI_MODEL =
-  process.env.SELECTEL_AI_MODEL || "z-ai/glm-5.3-flash";
+export const LLM_MODEL =
+  process.env.LLM_MODEL || "z-ai/glm-5.3-flash";
 
 const CHAT_TIMEOUT_MS = 60_000;
 
@@ -28,8 +39,8 @@ export interface ChatCompletionResult {
   };
 }
 
-export function isSelectelAiConfigured(): boolean {
-  return Boolean(process.env.SELECTEL_AI_API_KEY);
+export function isLlmConfigured(): boolean {
+  return Boolean(process.env.LLM_API_KEY || process.env.SELECTEL_AI_API_KEY);
 }
 
 interface RawChoice {
@@ -46,7 +57,7 @@ interface RawResponse {
 
 /**
  * Запрос к chat/completions. Бросает Error с понятным сообщением при
- * конфигурационной ошибке, таймауте или не-2xx ответе роутера.
+ * конфигурационной ошибке, таймауте или не-2xx ответе провайдера.
  */
 export async function createChatCompletion(
   messages: ChatMessage[],
@@ -56,9 +67,9 @@ export async function createChatCompletion(
     signal?: AbortSignal;
   } = {},
 ): Promise<ChatCompletionResult> {
-  const apiKey = process.env.SELECTEL_AI_API_KEY;
+  const apiKey = process.env.LLM_API_KEY || process.env.SELECTEL_AI_API_KEY;
   if (!apiKey) {
-    throw new Error("SELECTEL_AI_API_KEY is not configured");
+    throw new Error("LLM_API_KEY is not configured");
   }
 
   const controller = new AbortController();
@@ -68,14 +79,14 @@ export async function createChatCompletion(
   opts.signal?.addEventListener("abort", onOuterAbort, { once: true });
 
   try {
-    const res = await fetch(`${SELECTEL_AI_BASE_URL}/chat/completions`, {
+    const res = await fetch(`${LLM_BASE_URL}/chat/completions`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${apiKey}`,
       },
       body: JSON.stringify({
-        model: SELECTEL_AI_MODEL,
+        model: LLM_MODEL,
         messages,
         temperature: opts.temperature ?? 0.6,
         max_tokens: opts.maxTokens ?? 1024,
@@ -93,20 +104,18 @@ export async function createChatCompletion(
       } catch {
         // не JSON — оставляем сырой текст
       }
-      throw new Error(
-        `Selectel AI Router error ${res.status}: ${detail || "unknown"}`,
-      );
+      throw new Error(`LLM API error ${res.status}: ${detail || "unknown"}`);
     }
 
     const data = (await res.json()) as RawResponse;
     const content = data.choices?.[0]?.message?.content;
     if (typeof content !== "string" || content.length === 0) {
-      throw new Error("Selectel AI Router: пустой ответ модели");
+      throw new Error("LLM API: пустой ответ модели");
     }
 
     return {
       content,
-      model: data.model ?? SELECTEL_AI_MODEL,
+      model: data.model ?? LLM_MODEL,
       usage: data.usage,
     };
   } catch (err) {

@@ -6,7 +6,7 @@ import { getClientIp } from "@/lib/auth/get-ip";
 import { readJsonBody } from "@/lib/auth/request";
 import {
   createChatCompletion,
-  isSelectelAiConfigured,
+  isLlmConfigured,
   type ChatMessage,
 } from "@/lib/ai/selectel";
 import {
@@ -68,7 +68,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    if (!isSelectelAiConfigured()) {
+    if (!isLlmConfigured()) {
       return apiError("ИИ-куратор временно недоступен", 503);
     }
 
