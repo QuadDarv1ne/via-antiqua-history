@@ -6,7 +6,6 @@ import { getClientIp } from "@/lib/auth/get-ip";
 import { readJsonBody } from "@/lib/auth/request";
 import {
   createChatCompletion,
-  isLlmConfigured,
   type ChatMessage,
 } from "@/lib/ai/selectel";
 import {
@@ -66,10 +65,6 @@ export async function POST(req: NextRequest) {
         `Сообщение должно быть непустым и не длиннее ${MAX_MESSAGE_LENGTH} символов`,
         400,
       );
-    }
-
-    if (!isLlmConfigured()) {
-      return apiError("ИИ-куратор временно недоступен", 503);
     }
 
     const history = sanitizeHistory(body?.history);
