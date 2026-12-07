@@ -1,0 +1,63 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# via-antiqua-history — полностью автономный стек: приложение + локальная LLM
+# (Ollama). Ни одного внешнего AI-сервиса: модель крутится на вашей машине /
+# VPS, данные пользователей не покидают контур. Образец — docker-compose.ollama.yml
+# проекта deka-dekanat.
+#
+# Запуск:
+#   docker compose -f docker-compose.ollama.yml up -d --build
+#   # один раз дождаться загрузки модели (~2 ГБ) в логе ollama-init:
+#   docker compose -f docker-compose.ollama.yml logs -f ollama-init
+# Затем открыть http://localhost:3000.
+#
+# Модель qwen2.5:3b-instruct хорошо говорит по-русски и работает даже без GPU
+# (~2 ГБ). Заменить можно в переменной LLM_MODEL ниже (список: ollama.com/library),
+# например: qwen2.5:1.5b-instruct (быстрее, ~1 ГБ) или llama3.1:8b (умнее, ~5 ГБ).
+#
+# Приложение внутри контейнера автоматически ходит в Ollama по
+# LLM_BASE_URL=http://ollama:11434/v1 — ключ не нужен (Ollama игнорирует
+# Authorization, но непустое значение должно быть задано для API-роута).
+# ─────────────────────────────────────────────────────────────────────────────
+
+services:
+  ollama:
+    image: ollama/ollama:latest
+    container_name: via-antiqua-ollama
+    restart: unless-stopped
+    volumes:
+      - ollama-models:/root/.ollama
+
+  # одноразовая задача: скачать модель перед первым запуском
+  ollama-init:
+    image: ollama/ollama:latest
+    depends_on:
+      - ollama
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    command: >
+      'echo "Загружаем модель…"; OLLAMA_HOST=http://ollama:11434 ollama pull ${LLM_MODEL:-qwen2.5:3b-instruct} && echo "Модель готова."'
+
+  via-antiqua:
+    build: .
+    container_name: via-antiqua-app
+    restart: unless-stopped
+    depends_on:
+      - ollama
+    ports:
+      - "3000:3000"
+    volumes:
+      - app-data:/data
+    environment:
+      # Локальная модель вместо облачного Selectel AI Router
+      LLM_BASE_URL: "http://ollama:11434/v1"
+      LLM_MODEL: "${LLM_MODEL:-qwen2.5:3b-instruct}"
+      # Ollama не проверяет ключ, но роут требует непустое значение
+      LLM_API_KEY: "ollama-local"
+      JWT_SECRET: "${JWT_SECRET:?Задайте JWT_SECRET в .env или окружении}"
+      DB_PATH: "/data/app.db"
+      NEXT_PUBLIC_SITE_URL: "${NEXT_PUBLIC_SITE_URL:-http://localhost:3000}"
+      NODE_ENV: production
+
+volumes:
+  ollama-models:
+  app-data:
