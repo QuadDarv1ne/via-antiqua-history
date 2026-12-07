@@ -71,7 +71,7 @@ export const SITE_NAV = [...PUBLIC_NAV, ...PROTECTED_NAV] as const
 export const FOOTER_NAV = [...SITE_NAV] as const
 
 export const SOCIAL_LINKS = [
-  { href: 'https://rutube.ru/channel/4218729/', label: 'Rutube', title: 'Хижина программиста' },
+  { href: 'https://rutube.ru/channel/83050882/', label: 'Rutube', title: 'Хижина программиста' },
   { href: 'https://github.com/QuadDarv1ne', label: 'GitHub', title: 'QuadDarv1ne' },
   { href: 'https://vk.com/maestro7it', label: 'VK', title: 'maestro7it' },
   { href: 'https://live.vkvideo.ru/quadd4rv1n7', label: 'VK Video', title: 'quadd4rv1n7' },
