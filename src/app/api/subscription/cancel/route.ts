@@ -25,36 +25,38 @@ export async function POST(_request: NextRequest) {
       return rateLimitResponse(rl.resetMs);
     }
 
-    const db = getDb();
+    const db = await getDb();
     const now = toSqliteDateTime(new Date());
 
-    // SELECT + условный UPDATE в одной транзакции: если между чтением и
-    // записью статус изменился (истекла/отменена параллельным запросом),
-    // UPDATE по условию status = 'active' не сработает — чужие статусы
-    // не перезаписываются «отменой»
-    const cancelled = db.transaction(() => {
-      const result = db
-        .prepare(
-          `SELECT id FROM subscriptions
+    // SELECT + условный UPDATE: гонка между чтением и записью закрывается
+    // условием UPDATE status = 'active' — чужие статусы не перезаписываются
+    // «отменой», даже если параллельный запрос изменил состояние между
+    // нашими запросами (serverless: несколько инстансов)
+    const result = (await db
+      .prepare(
+        `SELECT id FROM subscriptions
          WHERE user_id = ? AND status = 'active' AND expires_at > ?
          LIMIT 1`,
-        )
-        .get(session.userId, now) as { id: string } | undefined;
+      )
+      .get(session.userId, now)) as { id: string } | undefined;
 
-      if (!result) return null;
+    if (!result) {
+      return apiError("Нет активной подписки для отмены", 400);
+    }
 
-      const updated = db
-        .prepare(
-          `UPDATE subscriptions SET status = 'cancelled', updated_at = ? WHERE id = ? AND status = 'active'`,
-        )
-        .run(now, result.id);
+    const updated = await db
+      .prepare(
+        `UPDATE subscriptions SET status = 'cancelled', updated_at = ? WHERE id = ? AND status = 'active'`,
+      )
+      .run(now, result.id);
 
-      if (updated.changes === 0) return null;
+    if (updated.changes === 0) {
+      return apiError("Нет активной подписки для отмены", 400);
+    }
 
-      return db
-        .prepare(`SELECT * FROM subscriptions WHERE id = ?`)
-        .get(result.id) as Record<string, unknown> | undefined;
-    })();
+    const cancelled = (await db
+      .prepare(`SELECT * FROM subscriptions WHERE id = ?`)
+      .get(result.id)) as Record<string, unknown> | undefined;
 
     if (!cancelled) {
       return apiError("Нет активной подписки для отмены", 400);

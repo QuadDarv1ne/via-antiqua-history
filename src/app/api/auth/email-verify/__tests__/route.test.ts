@@ -51,24 +51,30 @@ function buildRequest(url: string, body?: unknown): NextRequest {
 }
 
 async function seedUser(emailVerified = 0) {
-  const db = getDb()
+  const db = await getDb()
   const hash = await hashPassword('password123')
-  db.prepare(
+  await db.prepare(
     `INSERT INTO users (id, email, password_hash, name, email_verified)
      VALUES (?, ?, ?, 'Test User', ?)`,
   ).run(USER_ID, 'verify@test.local', hash, emailVerified)
   cookieStore.set(SESSION_COOKIE, signJwt({ userId: USER_ID, email: 'verify@test.local', tokenVersion: 0 }))
 }
 
-afterAll(() => {
-  getDb().close()
-  fs.rmSync(tmpDir, { recursive: true, force: true })
+afterAll(async () => {
+  ;(await getDb()).close()
+  // Windows: libSQL может отпускать файл БД с задержкой после close() —
+  // EPERM при очистке tmp не должен ронять набор тестов
+  try {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  } catch {
+    // tmpdir очищается ОС
+  }
 })
 
-beforeEach(() => {
+beforeEach(async () => {
   clearRateLimitStore()
   cookieStore.clear()
-  getDb().prepare('DELETE FROM users').run()
+  await (await getDb()).prepare('DELETE FROM users').run()
 })
 
 describe('POST /api/auth/email-verify/send', () => {
@@ -89,12 +95,12 @@ describe('POST /api/auth/email-verify/send', () => {
     await seedUser(0)
     const res = await sendPost(buildRequest('/api/auth/email-verify/send'))
     expect(res.status).toBe(200)
-    const db = getDb()
-    const token = db
+    const db = await getDb()
+    const token = (await db
       .prepare(
         `SELECT id, type, used FROM verification_tokens WHERE user_id = ? AND type = 'email_verify'`,
       )
-      .get(USER_ID) as { id: string; type: string; used: number } | undefined
+      .get(USER_ID)) as { id: string; type: string; used: number } | undefined
     expect(token).toBeDefined()
     expect(token!.type).toBe('email_verify')
     expect(token!.used).toBe(0)
@@ -102,18 +108,18 @@ describe('POST /api/auth/email-verify/send', () => {
 
   it('invalidates previous email_verify tokens when sending a new one', async () => {
     await seedUser(0)
-    const db = getDb()
-    db.prepare(
+    const db = await getDb()
+    await db.prepare(
       `INSERT INTO verification_tokens (id, user_id, type, code, expires_at)
        VALUES ('old-token', ?, 'email_verify', 'sha256:old', datetime('now', '+15 minutes'))`,
     ).run(USER_ID)
 
     await sendPost(buildRequest('/api/auth/email-verify/send'))
-    const used = db
+    const used = (await db
       .prepare(
         `SELECT used FROM verification_tokens WHERE id = 'old-token'`,
       )
-      .get() as { used: number }
+      .get()) as { used: number }
     expect(used.used).toBe(1)
   })
 })
@@ -132,9 +138,9 @@ describe('POST /api/auth/email-verify/confirm', () => {
 
   it('verifies email with a correct code', async () => {
     await seedUser(0)
-    const db = getDb()
+    const db = await getDb()
     // Прямо кладём код (хеш) в БД, как это сделал бы /send
-    db.prepare(
+    await db.prepare(
       `INSERT INTO verification_tokens (id, user_id, type, code, expires_at)
        VALUES ('verify-token', ?, 'email_verify', 'sha256:8d969eef6ecad3c29a3a629280e686cf0c3f5d5a86aff3ca12020c923adc6c92', datetime('now', '+15 minutes'))`,
     ).run(USER_ID)
@@ -143,16 +149,16 @@ describe('POST /api/auth/email-verify/confirm', () => {
       buildRequest('/api/auth/email-verify/confirm', { code: '123456' }),
     )
     expect(res.status).toBe(200)
-    const user = db
+    const user = (await db
       .prepare('SELECT email_verified FROM users WHERE id = ?')
-      .get(USER_ID) as { email_verified: number }
+      .get(USER_ID)) as { email_verified: number }
     expect(user.email_verified).toBe(1)
   })
 
   it('rejects a wrong code', async () => {
     await seedUser(0)
-    const db = getDb()
-    db.prepare(
+    const db = await getDb()
+    await db.prepare(
       `INSERT INTO verification_tokens (id, user_id, type, code, expires_at)
        VALUES ('verify-token-2', ?, 'email_verify', 'sha256:8d969eef6ecad3c29a3a629280e686cf0c3f5d5a86aff3ca12020c923adc6c92', datetime('now', '+15 minutes'))`,
     ).run(USER_ID)
@@ -161,16 +167,16 @@ describe('POST /api/auth/email-verify/confirm', () => {
       buildRequest('/api/auth/email-verify/confirm', { code: '999999' }),
     )
     expect(res.status).toBe(400)
-    const user = db
+    const user = (await db
       .prepare('SELECT email_verified FROM users WHERE id = ?')
-      .get(USER_ID) as { email_verified: number }
+      .get(USER_ID)) as { email_verified: number }
     expect(user.email_verified).toBe(0)
   })
 
   it('consumes the token so it cannot be reused', async () => {
     await seedUser(0)
-    const db = getDb()
-    db.prepare(
+    const db = await getDb()
+    await db.prepare(
       `INSERT INTO verification_tokens (id, user_id, type, code, expires_at)
        VALUES ('verify-token-3', ?, 'email_verify', 'sha256:8d969eef6ecad3c29a3a629280e686cf0c3f5d5a86aff3ca12020c923adc6c92', datetime('now', '+15 minutes'))`,
     ).run(USER_ID)
@@ -178,9 +184,9 @@ describe('POST /api/auth/email-verify/confirm', () => {
     await confirmPost(
       buildRequest('/api/auth/email-verify/confirm', { code: '123456' }),
     )
-    const used = db
+    const used = (await db
       .prepare(`SELECT used FROM verification_tokens WHERE id = 'verify-token-3'`)
-      .get() as { used: number }
+      .get()) as { used: number }
     expect(used.used).toBe(1)
   })
 })

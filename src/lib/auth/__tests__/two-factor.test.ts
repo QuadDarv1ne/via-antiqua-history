@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest'
-import Database from 'better-sqlite3'
+import { createClient } from '@libsql/client'
+import { Db } from '../db'
 import { totp } from '../totp'
 import {
   getRecoveryCodes,
@@ -9,6 +10,12 @@ import {
   hashCode,
   safeEqual,
 } from '../two-factor'
+
+// In-memory БД через проектную обёртку Db: consumeRecoveryCode принимает
+// именно её (better-sqlite3 заменён на @libsql/client)
+function makeDb(): Db {
+  return new Db(createClient({ url: ':memory:' }))
+}
 
 describe('getRecoveryCodes', () => {
   it('parses a valid JSON array of strings', () => {
@@ -83,53 +90,53 @@ describe('verifySecondFactorCode', () => {
 })
 
 describe('consumeRecoveryCode', () => {
-  it('consumes a matching recovery code and persists the list', () => {
-    const db = new Database(':memory:')
-    db.exec('CREATE TABLE users (id TEXT PRIMARY KEY, recovery_codes TEXT)')
-    db.prepare('INSERT INTO users (id, recovery_codes) VALUES (?, ?)').run(
+  it('consumes a matching recovery code and persists the list', async () => {
+    const db = makeDb()
+    await db.prepare('CREATE TABLE users (id TEXT PRIMARY KEY, recovery_codes TEXT)').run()
+    await db.prepare('INSERT INTO users (id, recovery_codes) VALUES (?, ?)').run(
       'u1',
       JSON.stringify(['AAAA1111', 'BBBB2222']),
     )
 
-    expect(consumeRecoveryCode(db, 'u1', 'aaaa1111')).toBe(true)
+    expect(await consumeRecoveryCode(db, 'u1', 'aaaa1111')).toBe(true)
 
-    const stored = db
+    const stored = (await db
       .prepare('SELECT recovery_codes FROM users WHERE id = ?')
-      .get('u1') as { recovery_codes: string }
+      .get('u1')) as { recovery_codes: string }
     expect(JSON.parse(stored.recovery_codes)).toEqual(['BBBB2222'])
   })
 
-  it('returns false for a non-matching code', () => {
-    const db = new Database(':memory:')
-    db.exec('CREATE TABLE users (id TEXT PRIMARY KEY, recovery_codes TEXT)')
-    db.prepare('INSERT INTO users (id, recovery_codes) VALUES (?, ?)').run(
+  it('returns false for a non-matching code', async () => {
+    const db = makeDb()
+    await db.prepare('CREATE TABLE users (id TEXT PRIMARY KEY, recovery_codes TEXT)').run()
+    await db.prepare('INSERT INTO users (id, recovery_codes) VALUES (?, ?)').run(
       'u1',
       JSON.stringify(['AAAA1111']),
     )
 
-    expect(consumeRecoveryCode(db, 'u1', 'ZZZZ9999')).toBe(false)
+    expect(await consumeRecoveryCode(db, 'u1', 'ZZZZ9999')).toBe(false)
   })
 
-  it('returns false when user has no codes', () => {
-    const db = new Database(':memory:')
-    db.exec('CREATE TABLE users (id TEXT PRIMARY KEY, recovery_codes TEXT)')
-    db.prepare('INSERT INTO users (id, recovery_codes) VALUES (?, NULL)').run(
+  it('returns false when user has no codes', async () => {
+    const db = makeDb()
+    await db.prepare('CREATE TABLE users (id TEXT PRIMARY KEY, recovery_codes TEXT)').run()
+    await db.prepare('INSERT INTO users (id, recovery_codes) VALUES (?, NULL)').run(
       'u1',
     )
 
-    expect(consumeRecoveryCode(db, 'u1', 'AAAA1111')).toBe(false)
+    expect(await consumeRecoveryCode(db, 'u1', 'AAAA1111')).toBe(false)
   })
 
-  it('returns false on the second consume of the same code (single-use)', () => {
-    const db = new Database(':memory:')
-    db.exec('CREATE TABLE users (id TEXT PRIMARY KEY, recovery_codes TEXT)')
-    db.prepare('INSERT INTO users (id, recovery_codes) VALUES (?, ?)').run(
+  it('returns false on the second consume of the same code (single-use)', async () => {
+    const db = makeDb()
+    await db.prepare('CREATE TABLE users (id TEXT PRIMARY KEY, recovery_codes TEXT)').run()
+    await db.prepare('INSERT INTO users (id, recovery_codes) VALUES (?, ?)').run(
       'u1',
       JSON.stringify(['AAAA1111']),
     )
 
-    expect(consumeRecoveryCode(db, 'u1', 'AAAA1111')).toBe(true)
-    expect(consumeRecoveryCode(db, 'u1', 'AAAA1111')).toBe(false)
+    expect(await consumeRecoveryCode(db, 'u1', 'AAAA1111')).toBe(true)
+    expect(await consumeRecoveryCode(db, 'u1', 'AAAA1111')).toBe(false)
   })
 })
 
@@ -156,19 +163,19 @@ describe('hashed recovery codes (sha256 storage)', () => {
     expect(result.ok).toBe(false)
   })
 
-  it('consume находит и удаляет хэшированный код', () => {
-    const db = new Database(':memory:')
-    db.exec('CREATE TABLE users (id TEXT PRIMARY KEY, recovery_codes TEXT)')
-    db.prepare('INSERT INTO users (id, recovery_codes) VALUES (?, ?)').run(
+  it('consume находит и удаляет хэшированный код', async () => {
+    const db = makeDb()
+    await db.prepare('CREATE TABLE users (id TEXT PRIMARY KEY, recovery_codes TEXT)').run()
+    await db.prepare('INSERT INTO users (id, recovery_codes) VALUES (?, ?)').run(
       'u1',
       hashedRaw,
     )
 
-    expect(consumeRecoveryCode(db, 'u1', 'WXYZ9876')).toBe(true)
+    expect(await consumeRecoveryCode(db, 'u1', 'WXYZ9876')).toBe(true)
 
-    const stored = db
+    const stored = (await db
       .prepare('SELECT recovery_codes FROM users WHERE id = ?')
-      .get('u1') as { recovery_codes: string }
+      .get('u1')) as { recovery_codes: string }
     expect(JSON.parse(stored.recovery_codes)).toEqual([hashRecoveryCodes(['ABCD1234'])[0]])
   })
 })

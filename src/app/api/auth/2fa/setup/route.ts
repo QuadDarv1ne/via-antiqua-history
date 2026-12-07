@@ -31,7 +31,7 @@ export async function POST(req: NextRequest) {
     const { code, password } = body as { code?: string; password?: string };
     const isConfirmStep = Boolean(code);
 
-    const db = getDb();
+    const db = await getDb();
 
     if (!isConfirmStep) {
       // --- SETUP STEP: generate QR code ---
@@ -40,9 +40,9 @@ export async function POST(req: NextRequest) {
         return rateLimitResponse(rl.resetMs);
       }
 
-      const user = db
+      const user = (await db
         .prepare("SELECT totp_enabled FROM users WHERE id = ?")
-        .get(session.userId) as Record<string, unknown> | undefined;
+        .get(session.userId)) as Record<string, unknown> | undefined;
 
       if (user?.totp_enabled) {
         return apiError("2FA уже включена. Сначала отключите её в профиле", 400);
@@ -50,9 +50,9 @@ export async function POST(req: NextRequest) {
 
       // Повторный запрос setup (двойной клик): переиспользуем ещё не истёкший
       // секрет, чтобы QR-код и подтверждаемый код относились к одному секрету
-      const existing = db
+      const existing = (await db
         .prepare("SELECT totp_secret, totp_secret_expires_at FROM users WHERE id = ?")
-        .get(session.userId) as
+        .get(session.userId)) as
         | { totp_secret: string | null; totp_secret_expires_at: string | null }
         | undefined;
 
@@ -79,9 +79,11 @@ export async function POST(req: NextRequest) {
       const qrCode = await toDataURL(uri);
 
       const secretExpiresAt = Date.now() + 15 * 60 * 1000;
-      db.prepare(
-        "UPDATE users SET totp_secret = ?, totp_secret_expires_at = ? WHERE id = ?",
-      ).run(secret, String(secretExpiresAt), session.userId);
+      await db
+        .prepare(
+          "UPDATE users SET totp_secret = ?, totp_secret_expires_at = ? WHERE id = ?",
+        )
+        .run(secret, String(secretExpiresAt), session.userId);
 
       return apiOk({ qrCode });
     }
@@ -106,11 +108,11 @@ export async function POST(req: NextRequest) {
       return apiError("Некорректный пароль", 400);
     }
 
-    const user = db
+    const user = (await db
       .prepare(
         "SELECT totp_secret, totp_secret_expires_at, password_hash, totp_enabled FROM users WHERE id = ?",
       )
-      .get(session.userId) as Record<string, unknown> | undefined;
+      .get(session.userId)) as Record<string, unknown> | undefined;
 
     if (!user || !user.totp_secret) {
       return apiError("2FA не настроен. Запросите setup сначала", 400);
@@ -126,9 +128,11 @@ export async function POST(req: NextRequest) {
     const expiresAt = Number(user.totp_secret_expires_at || 0);
     if (expiresAt && Date.now() > expiresAt) {
       // Очищаем истёкший secret
-      db.prepare(
-        "UPDATE users SET totp_secret = NULL, totp_secret_expires_at = NULL WHERE id = ?",
-      ).run(session.userId);
+      await db
+        .prepare(
+          "UPDATE users SET totp_secret = NULL, totp_secret_expires_at = NULL WHERE id = ?",
+        )
+        .run(session.userId);
       return apiError("Код QR-кода истёк. Запросите настройку заново", 400);
     }
 
@@ -149,11 +153,12 @@ export async function POST(req: NextRequest) {
       randomBytes(4).toString("hex").toUpperCase(),
     );
 
-    // Включаем 2FA атомарно: условие totp_enabled = 0 защищает от гонки двух
-    // параллельных confirm (двойной клик) — иначе каждый сгенерировал бы свой
-    // набор recovery-кодов, и коды из первого ответа перестали бы действовать.
-    // В БД хранятся хэши кодов (не plaintext): при утечке БД коды недоступны
-    const enabled = db
+    // Включаем 2FA без транзакции: CAS-условие totp_enabled = 0 защищает от
+    // гонки двух параллельных confirm (двойной клик) — чужое состояние не
+    // перезаписывается, changes === 0 означает, что 2FA уже включил
+    // параллельный запрос. В БД хранятся хэши кодов (не plaintext): при
+    // утечке БД коды недоступны
+    const enabled = await db
       .prepare(
         "UPDATE users SET totp_enabled = 1, recovery_codes = ?, totp_secret_expires_at = NULL WHERE id = ? AND totp_enabled = 0",
       )

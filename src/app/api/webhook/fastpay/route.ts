@@ -118,7 +118,7 @@ async function handlePaymentCompleted(data: unknown) {
     return;
   }
 
-  const db = getDb();
+  const db = await getDb();
   const now = toSqliteDateTime(new Date());
   const expiresAt = toSqliteDateTime(
     new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
@@ -127,14 +127,14 @@ async function handlePaymentCompleted(data: unknown) {
   const paymentData = data;
 
   // Ищем платеж по externalPaymentId (наш payment_id)
-  const payment = db
+  const payment = (await db
     .prepare(
       `
-    SELECT id, user_id, amount, currency, status FROM payments 
+    SELECT id, user_id, amount, currency, status FROM payments
     WHERE id = ? OR external_payment_id = ?
   `,
     )
-    .get(paymentData.externalPaymentId, paymentData.paymentId) as
+    .get(paymentData.externalPaymentId, paymentData.paymentId)) as
     | {
         id: string;
         user_id: string;
@@ -190,96 +190,101 @@ async function handlePaymentCompleted(data: unknown) {
     );
   }
 
-  // Обновляем статус платежа и активируем подписку атомарно.
-  // Условие status = 'pending' защищает от гонки с другими вебхуками.
-  const tx = db.transaction(() => {
-    const paid = db
-      .prepare(
-        `
-      UPDATE payments 
-      SET status = 'paid', 
-          external_payment_id = ?, 
-          updated_at = ? 
+  // Обновляем статус платежа и активируем подписку. Атомарность прежней
+  // транзакции заменена CAS-условиями: каждый UPDATE выполняется только
+  // при исходном статусе (WHERE status = 'pending' / 'failed' /
+  // status IN ('cancelled', 'pending', 'expired')), поэтому гонка между
+  // чтением и записью закрывается условием UPDATE — параллельный вебхук
+  // не перезапишет уже изменённое состояние между нашими запросами
+  // (serverless: несколько инстансов)
+  const paid = await db
+    .prepare(
+      `
+      UPDATE payments
+      SET status = 'paid',
+          external_payment_id = ?,
+          updated_at = ?
       WHERE id = ? AND status = 'pending'
     `,
+    )
+    .run(paymentData.paymentId, now, payment.id);
+
+  if (paid.changes === 0) {
+    // Платёж уже не 'pending'. Проверяем текущее состояние:
+    // - 'paid'/'refunded' — повторная доставка, пропускаем (идемпотентность);
+    // - 'failed' — пользователь реально оплатил, но 30-минутная очистка
+    //   (или событие payment.failed) успела пометить платёж failed раньше.
+    //   FastPay не ретраит — молчаливый пропуск означал бы потерю оплаты,
+    //   поэтому восстанавливаем платёж и активируем подписку.
+    const current = (await db
+      .prepare("SELECT status FROM payments WHERE id = ?")
+      .get(payment.id)) as { status: string } | undefined;
+
+    if (!current || current.status !== "failed") {
+      return;
+    }
+
+    const restoredPayment = await db
+      .prepare(
+        `
+        UPDATE payments
+        SET status = 'paid',
+            external_payment_id = ?,
+            updated_at = ?
+        WHERE id = ? AND status = 'failed'
+      `,
       )
       .run(paymentData.paymentId, now, payment.id);
 
-    if (paid.changes === 0) {
-      // Платёж уже не 'pending'. Проверяем текущее состояние:
-      // - 'paid'/'refunded' — повторная доставка, пропускаем (идемпотентность);
-      // - 'failed' — пользователь реально оплатил, но 30-минутная очистка
-      //   (или событие payment.failed) успела пометить платёж failed раньше.
-      //   FastPay не ретраит — молчаливый пропуск означал бы потерю оплаты,
-      //   поэтому восстанавливаем платёж и активируем подписку.
-      const current = db
-        .prepare("SELECT status FROM payments WHERE id = ?")
-        .get(payment.id) as { status: string } | undefined;
+    if (restoredPayment.changes === 0) {
+      // Между проверкой статуса и записью платёж успел сменить
+      // состояние (например, payment.refunded) — восстановление отменяем;
+      // CAS-условие status = 'failed' не даёт перезаписать чужой статус
+      console.warn(
+        `Payment ${payment.id} restore: no longer failed — skipped`,
+      );
+      return;
+    }
 
-      if (!current || current.status !== "failed") {
-        return;
-      }
+    const sub = (await db
+      .prepare(
+        "SELECT id FROM subscriptions WHERE user_id = ? AND payment_id = ?",
+      )
+      .get(payment.user_id, payment.id)) as { id: string } | undefined;
 
-      const restoredPayment = db
-        .prepare(
-          `
-        UPDATE payments 
-        SET status = 'paid', 
-            external_payment_id = ?, 
-            updated_at = ? 
-        WHERE id = ? AND status = 'failed'
-      `,
-        )
-        .run(paymentData.paymentId, now, payment.id);
+    if (!sub) {
+      // Подписка для этого платежа не найдена — данные рассинхронизированы,
+      // без неё активировать нечего
+      console.error(
+        `Subscription not found for payment ${payment.id} — restore skipped`,
+      );
+      return;
+    }
 
-      if (restoredPayment.changes === 0) {
-        // Между проверкой статуса и транзакцией платёж успел сменить
-        // состояние (например, payment.refunded) — восстановление отменяем
-        console.warn(
-          `Payment ${payment.id} restore: no longer failed — skipped`,
-        );
-        return;
-      }
+    // Если у пользователя уже есть активная подписка (новый платёж прошёл
+    // раньше, чем пришёл late payment.completed за старый), не создаём
+    // второй активный статус: платёж помечаем оплаченным для истории,
+    // но восстановленную подписку не активируем. Учитываем и 'pending' —
+    // она вот-вот станет активной, и две подписки не должны пересечься.
+    // Истёкшая подписка (status='active', но срок прошёл) конкурентом не
+    // считается: она не даёт доступа, и новая оплата должна активироваться
+    const existingActive = (await db
+      .prepare(
+        "SELECT id FROM subscriptions WHERE user_id = ? AND status IN ('active', 'pending') AND expires_at > datetime('now') AND id != ?",
+      )
+      .get(payment.user_id, sub.id)) as { id: string } | undefined;
 
-      const sub = db
-        .prepare(
-          "SELECT id FROM subscriptions WHERE user_id = ? AND payment_id = ?",
-        )
-        .get(payment.user_id, payment.id) as { id: string } | undefined;
-
-      if (!sub) {
-        // Подписка для этого платежа не найдена — данные рассинхронизированы,
-        // без неё активировать нечего
-        console.error(
-          `Subscription not found for payment ${payment.id} — restore skipped`,
-        );
-        return;
-      }
-
-      // Если у пользователя уже есть активная подписка (новый платёж прошёл
-      // раньше, чем пришёл late payment.completed за старый), не создаём
-      // второй активный статус: платёж помечаем оплаченным для истории,
-      // но восстановленную подписку не активируем. Учитываем и 'pending' —
-      // она вот-вот станет активной, и две подписки не должны пересечься.
-      // Истёкшая подписка (status='active', но срок прошёл) конкурентом не
-      // считается: она не даёт доступа, и новая оплата должна активироваться
-      const existingActive = db
-        .prepare(
-          "SELECT id FROM subscriptions WHERE user_id = ? AND status IN ('active', 'pending') AND expires_at > datetime('now') AND id != ?",
-        )
-        .get(payment.user_id, sub.id) as { id: string } | undefined;
-
-      // Восстановление может понадобиться для трёх статусов подписки:
-      // - 'cancelled' — событие payment.failed или 30-минутная очистка
-      //   отменили подписку после реальной оплаты;
-      // - 'pending' — подписка ещё ждёт активации (гонка событий);
-      // - 'expired' — очистка успела перевести истёкший/отменённый ряд
-      //   в 'expired' до прихода запоздавшего payment.completed.
-      // Если ряд в ином состоянии (уже 'active') — changes === 0, доступа
-      // пользователь и так не потерял, пропускаем молча.
-      const restored = db
-        .prepare(
-          `
+    // Восстановление может понадобиться для трёх статусов подписки:
+    // - 'cancelled' — событие payment.failed или 30-минутная очистка
+    //   отменили подписку после реальной оплаты;
+    // - 'pending' — подписка ещё ждёт активации (гонка событий);
+    // - 'expired' — очистка успела перевести истёкший/отменённый ряд
+    //   в 'expired' до прихода запоздавшего payment.completed.
+    // Если ряд в ином состоянии (уже 'active') — changes === 0, доступа
+    // пользователь и так не потерял, пропускаем молча.
+    const restored = await db
+      .prepare(
+        `
         UPDATE subscriptions
         SET status = ?,
             payment_id = ?,
@@ -287,45 +292,46 @@ async function handlePaymentCompleted(data: unknown) {
             expires_at = ?
         WHERE id = ? AND status IN ('cancelled', 'pending', 'expired')
       `,
-        )
-        .run(
-          existingActive ? "cancelled" : "active",
-          payment.id,
-          now,
-          expiresAt,
-          sub.id,
-        );
-
-      if (restored.changes === 0) {
-        console.warn(
-          `Payment ${payment.id} restore: subscription ${sub.id} already in a different state — left untouched`,
-        );
-      }
-
-      console.warn(
-        existingActive
-          ? `Payment ${payment.id} was marked failed but completed — subscription kept cancelled (another one is active)`
-          : `Payment ${payment.id} was marked failed but completed — subscription restored`,
+      )
+      .run(
+        existingActive ? "cancelled" : "active",
+        payment.id,
+        now,
+        expiresAt,
+        sub.id,
       );
-      return;
+
+    if (restored.changes === 0) {
+      console.warn(
+        `Payment ${payment.id} restore: subscription ${sub.id} already in a different state — left untouched`,
+      );
     }
 
-    // Та же защита от гонки, что в restore-path: если у пользователя уже
-    // активна другая подписка (оплачен параллельный платёж чуть раньше),
-    // этот платёж не создаёт вторую активную подписку — иначе после двух
-    // оплат было бы два активных статуса. Учитываем и 'pending' (как в
-    // restore-path): параллельный pending-платёж вот-вот станет активным,
-    // и две подписки не должны пересечься. Истёкшая подписка (срок прошёл,
-    // но статус остался 'active' — см. expireSubscriptions) конкурентом не
-    // считается: иначе повторная оплата после истечения «гасила» бы новую
-    // подписку, и пользователь платил бы без доступа
-    const otherActive = db
-      .prepare(
-        "SELECT id FROM subscriptions WHERE user_id = ? AND status IN ('active', 'pending') AND expires_at > datetime('now') AND payment_id != ?",
-      )
-      .get(payment.user_id, payment.id) as { id: string } | undefined;
+    console.warn(
+      existingActive
+        ? `Payment ${payment.id} was marked failed but completed — subscription kept cancelled (another one is active)`
+        : `Payment ${payment.id} was marked failed but completed — subscription restored`,
+    );
+    return;
+  }
 
-    db.prepare(
+  // Та же защита от гонки, что в restore-path: если у пользователя уже
+  // активна другая подписка (оплачен параллельный платёж чуть раньше),
+  // этот платёж не создаёт вторую активную подписку — иначе после двух
+  // оплат было бы два активных статуса. Учитываем и 'pending' (как в
+  // restore-path): параллельный pending-платёж вот-вот станет активным,
+  // и две подписки не должны пересечься. Истёкшая подписка (срок прошёл,
+  // но статус остался 'active' — см. expireSubscriptions) конкурентом не
+  // считается: иначе повторная оплата после истечения «гасила» бы новую
+  // подписку, и пользователь платил бы без доступа
+  const otherActive = (await db
+    .prepare(
+      "SELECT id FROM subscriptions WHERE user_id = ? AND status IN ('active', 'pending') AND expires_at > datetime('now') AND payment_id != ?",
+    )
+    .get(payment.user_id, payment.id)) as { id: string } | undefined;
+
+  await db
+    .prepare(
       `
       UPDATE subscriptions
       SET status = ?,
@@ -334,7 +340,8 @@ async function handlePaymentCompleted(data: unknown) {
           expires_at = ?
       WHERE user_id = ? AND status = 'pending' AND payment_id = ?
     `,
-    ).run(
+    )
+    .run(
       otherActive ? "cancelled" : "active",
       payment.id,
       now,
@@ -342,9 +349,6 @@ async function handlePaymentCompleted(data: unknown) {
       payment.user_id,
       payment.id,
     );
-  });
-
-  tx();
 
   // Subscription activated — extend or add webhook notifications here
 }
@@ -358,19 +362,19 @@ async function handlePaymentFailed(data: unknown) {
     return;
   }
 
-  const db = getDb();
+  const db = await getDb();
   const now = toSqliteDateTime(new Date());
 
   const paymentData = data;
 
-  const payment = db
+  const payment = (await db
     .prepare(
       `
-    SELECT id, status FROM payments 
+    SELECT id, status FROM payments
     WHERE id = ? OR external_payment_id = ?
   `,
     )
-    .get(paymentData.externalPaymentId, paymentData.paymentId) as
+    .get(paymentData.externalPaymentId, paymentData.paymentId)) as
     | { id: string; status: string }
     | undefined;
 
@@ -389,34 +393,33 @@ async function handlePaymentFailed(data: unknown) {
     return;
   }
 
-  db.transaction(() => {
-    // Условный UPDATE: если между чтением статуса и транзакцией платёж
-    // успел стать paid (гонка с payment.completed), изменения не происходит —
-    // и подписку отменять нельзя, иначе оплаченный доступ пропадёт
-    const failed = db
-      .prepare(
-        `
-      UPDATE payments 
-      SET status = 'failed', 
-          updated_at = ? 
+  // Условный UPDATE вместо транзакции: если между чтением статуса и записью
+  // платёж успел стать paid (гонка с payment.completed), CAS-условие
+  // status = 'pending' не даёт перезаписать его — и подписку отменять
+  // нельзя, иначе оплаченный доступ пропадёт
+  const failed = await db
+    .prepare(
+      `
+      UPDATE payments
+      SET status = 'failed',
+          updated_at = ?
       WHERE id = ? AND status = 'pending'
     `,
+    )
+    .run(now, payment.id);
+
+  if (failed.changes !== 0) {
+    await db
+      .prepare(
+        `
+        UPDATE subscriptions
+        SET status = 'cancelled',
+            updated_at = ?
+        WHERE payment_id = ? AND status = 'pending'
+      `,
       )
       .run(now, payment.id);
-
-    if (failed.changes === 0) {
-      return;
-    }
-
-    db.prepare(
-      `
-      UPDATE subscriptions
-      SET status = 'cancelled',
-          updated_at = ?
-      WHERE payment_id = ? AND status = 'pending'
-    `,
-    ).run(now, payment.id);
-  })();
+  }
 
   console.warn(
     `Payment failed: ${paymentData.externalPaymentId} / ${paymentData.paymentId}`,
@@ -433,20 +436,20 @@ async function handlePaymentRefunded(data: unknown) {
     return;
   }
 
-  const db = getDb();
+  const db = await getDb();
   const now = toSqliteDateTime(new Date());
 
   const paymentData = data;
 
   // Look up the payment to get the internal ID
-  const payment = db
+  const payment = (await db
     .prepare(
       `
-    SELECT id, status FROM payments 
+    SELECT id, status FROM payments
     WHERE id = ? OR external_payment_id = ?
   `,
     )
-    .get(paymentData.externalPaymentId, paymentData.paymentId) as
+    .get(paymentData.externalPaymentId, paymentData.paymentId)) as
     | { id: string; status: string }
     | undefined;
 
@@ -463,23 +466,29 @@ async function handlePaymentRefunded(data: unknown) {
     return;
   }
 
-  // Обновляем статус платежа и отменяем подписку атомарно
-  db.transaction(() => {
-    db.prepare(
+  // Обновляем статус платежа и отменяем подписку. Прежняя транзакция
+  // заменена последовательными записями: платеж помечается 'refunded'
+  // безусловно по id (статус уже проверен выше), подписка переводится
+  // в 'expired' CAS-условием по status — параллельное изменение статуса
+  // между нашими запросами не перезаписывается
+  await db
+    .prepare(
       `
-      UPDATE payments 
-      SET status = 'refunded', 
-          updated_at = ? 
+      UPDATE payments
+      SET status = 'refunded',
+          updated_at = ?
       WHERE id = ?
     `,
-    ).run(now, payment.id);
+    )
+    .run(now, payment.id);
 
-    // Возврат средств забирает доступ СРАЗУ. Недостаточно перевести
-    // подписку в 'cancelled': /api/subscription/status отдаёт отменённую
-    // подписку с неистёкшим expires_at как действующую («доступ до конца
-    // оплаченного периода» — это про отмену пользователем, а не про
-    // возврат денег). Поэтому переводим в 'expired' и обнуляем срок
-    db.prepare(
+  // Возврат средств забирает доступ СРАЗУ. Недостаточно перевести
+  // подписку в 'cancelled': /api/subscription/status отдаёт отменённую
+  // подписку с неистёкшим expires_at как действующую («доступ до конца
+  // оплаченного периода» — это про отмену пользователем, а не про
+  // возврат денег). Поэтому переводим в 'expired' и обнуляем срок
+  await db
+    .prepare(
       `
       UPDATE subscriptions
       SET status = 'expired',
@@ -487,8 +496,8 @@ async function handlePaymentRefunded(data: unknown) {
           updated_at = ?
       WHERE payment_id = ? AND status IN ('active', 'pending', 'cancelled')
     `,
-    ).run(now, payment.id);
-  })();
+    )
+    .run(now, payment.id);
 
   console.warn(
     `Payment refunded: ${paymentData.externalPaymentId} / ${paymentData.paymentId}`,

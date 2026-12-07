@@ -25,10 +25,10 @@ export async function POST(request: NextRequest) {
       return rateLimitResponse(rl.resetMs)
     }
 
-    const db = getDb()
+    const db = await getDb()
     const now = toSqliteDateTime(new Date())
 
-    const activeSub = db.prepare(`
+    const activeSub = await db.prepare(`
       SELECT id FROM subscriptions
       WHERE user_id = ? AND status = 'active' AND expires_at > ?
       LIMIT 1
@@ -42,23 +42,25 @@ export async function POST(request: NextRequest) {
       new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
     )
 
-    // Проверка и активация в одной транзакции: условие status = 'pending'
-    // защищает от гонки с вебхуком (payment.completed), который мог активировать
-    // подписку между нашим SELECT и UPDATE
-    const result = db.transaction((): { activated: boolean; currentStatus: string | null } => {
-      const paidSub = db.prepare(`
-        SELECT id FROM subscriptions
-        WHERE user_id = ? AND status = 'pending' AND payment_id IN (
-          SELECT id FROM payments WHERE user_id = ? AND status = 'paid'
-        )
-        LIMIT 1
-      `).get(session.userId, session.userId) as { id: string } | undefined
+    // Проверка и активация без транзакции: гонка с вебхуком
+    // (payment.completed), который мог активировать подписку между нашим
+    // SELECT и UPDATE, закрывается CAS-условием UPDATE status = 'pending' —
+    // чужие состояния не перезаписываются, changes === 0 означает, что
+    // запись изменил параллельный запрос
+    const paidSub = (await db.prepare(`
+      SELECT id FROM subscriptions
+      WHERE user_id = ? AND status = 'pending' AND payment_id IN (
+        SELECT id FROM payments WHERE user_id = ? AND status = 'paid'
+      )
+      LIMIT 1
+    `).get(session.userId, session.userId)) as { id: string } | undefined
 
-      if (!paidSub) {
-        return { activated: false, currentStatus: null }
-      }
+    let result: { activated: boolean; currentStatus: string | null }
 
-      const updated = db.prepare(`
+    if (!paidSub) {
+      result = { activated: false, currentStatus: null }
+    } else {
+      const updated = await db.prepare(`
         UPDATE subscriptions SET status = 'active', updated_at = ?, expires_at = ?
         WHERE id = ? AND status = 'pending'
       `).run(now, expiresAt, paidSub.id)
@@ -66,14 +68,14 @@ export async function POST(request: NextRequest) {
       if (updated.changes === 0) {
         // Гонка: подписку уже активировал вебхук (или отменил payment.failed).
         // Возвращаем фактическое состояние, а не ложный «успех»
-        const current = db.prepare(`
+        const current = (await db.prepare(`
           SELECT status FROM subscriptions WHERE id = ?
-        `).get(paidSub.id) as { status: string } | undefined
-        return { activated: false, currentStatus: current?.status ?? null }
+        `).get(paidSub.id)) as { status: string } | undefined
+        result = { activated: false, currentStatus: current?.status ?? null }
+      } else {
+        result = { activated: true, currentStatus: 'active' }
       }
-
-      return { activated: true, currentStatus: 'active' }
-    })()
+    }
 
     if (!result.activated) {
       if (result.currentStatus === 'active') {

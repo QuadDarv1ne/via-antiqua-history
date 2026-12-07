@@ -22,12 +22,12 @@ export async function GET(request: NextRequest) {
       return apiError("Не авторизован", 401);
     }
 
-    const db = getDb();
-    const user = db
+    const db = await getDb();
+    const user = (await db
       .prepare(
         "SELECT id, email, name, email_verified, totp_enabled, created_at FROM users WHERE id = ?",
       )
-      .get(session.userId) as Record<string, unknown> | undefined;
+      .get(session.userId)) as Record<string, unknown> | undefined;
 
     if (!user) {
       // Единый код для отсутствующей сессии и отсутствующего пользователя:

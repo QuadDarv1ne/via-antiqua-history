@@ -84,8 +84,8 @@ export async function POST(req: NextRequest) {
       return rateLimitResponse(ipRl.resetMs);
     }
 
-    const db = getDb();
-    const rawUser = db
+    const db = await getDb();
+    const rawUser = await db
       .prepare(
         "SELECT id, email, password_hash, name, email_verified, totp_secret, totp_enabled, recovery_codes, password_changed_at, created_at FROM users WHERE email = ?",
       )
@@ -137,7 +137,7 @@ export async function POST(req: NextRequest) {
       }
       if (result.reason === "recovery") {
         // Поглощение кода должно пройти успешно — иначе код уже был использован
-        if (!consumeRecoveryCode(db, user.id, totpCode)) {
+        if (!(await consumeRecoveryCode(db, user.id, totpCode))) {
           return apiError("Неверный код 2FA", 401);
         }
       }

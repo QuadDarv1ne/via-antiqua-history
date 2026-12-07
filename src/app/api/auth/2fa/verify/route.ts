@@ -52,8 +52,8 @@ export async function POST(req: NextRequest) {
       return apiError('Некорректный код', 400)
     }
 
-    const db = getDb()
-    const user = db.prepare('SELECT totp_secret, totp_enabled, recovery_codes FROM users WHERE id = ?').get(session.userId) as Record<string, unknown> | undefined
+    const db = await getDb()
+    const user = (await db.prepare('SELECT totp_secret, totp_enabled, recovery_codes FROM users WHERE id = ?').get(session.userId)) as Record<string, unknown> | undefined
 
     if (!user || !user.totp_enabled) {
       return apiError('2FA не включён', 400)
@@ -70,7 +70,7 @@ export async function POST(req: NextRequest) {
 
     if (result.reason === 'recovery') {
       // Поглощение кода должно пройти успешно — иначе код уже был использован
-      if (!consumeRecoveryCode(db, session.userId, code)) {
+      if (!(await consumeRecoveryCode(db, session.userId, code))) {
         return apiError('Неверный код', 401)
       }
       return apiOk({ usedRecoveryCode: true })
@@ -108,8 +108,8 @@ export async function DELETE(req: NextRequest) {
       return apiError('Некорректный пароль', 400)
     }
 
-    const db = getDb()
-    const user = db.prepare('SELECT password_hash FROM users WHERE id = ?').get(session.userId) as Record<string, unknown> | undefined
+    const db = await getDb()
+    const user = (await db.prepare('SELECT password_hash FROM users WHERE id = ?').get(session.userId)) as Record<string, unknown> | undefined
 
     if (!user) {
       return apiError('Пользователь не найден', 404)
@@ -122,9 +122,11 @@ export async function DELETE(req: NextRequest) {
 
     // Чистим и секрет, и его срок: иначе после повторного setup-запроса
     // переиспользовался бы старый (истёкший или «висящий») секрет
-    db.prepare(
-      "UPDATE users SET totp_secret = NULL, totp_secret_expires_at = NULL, totp_enabled = 0, recovery_codes = ? WHERE id = ?",
-    ).run('[]', session.userId)
+    await db
+      .prepare(
+        "UPDATE users SET totp_secret = NULL, totp_secret_expires_at = NULL, totp_enabled = 0, recovery_codes = ? WHERE id = ?",
+      )
+      .run('[]', session.userId)
 
     return apiOk()
   } catch (err) {

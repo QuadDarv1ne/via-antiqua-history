@@ -24,12 +24,12 @@ export async function GET(request: NextRequest) {
       return rateLimitResponse(rl.resetMs);
     }
 
-    const db = getDb();
+    const db = await getDb();
     // Просроченные 'active'/'cancelled' честно помечаем 'expired': статус
     // в ответе и платёжная логика видят реальное состояние
-    expireSubscriptions();
+    await expireSubscriptions();
 
-    const rawSub = db
+    const rawSub = await db
       .prepare(
         `
       SELECT * FROM subscriptions

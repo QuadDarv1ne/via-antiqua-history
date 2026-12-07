@@ -78,9 +78,10 @@ export async function createSession(
   passwordChangedAt?: string | null,
 ) {
   const { getDb } = await import("@/lib/auth/db");
-  const user = getDb()
-    .prepare("SELECT token_version FROM users WHERE id = ?")
-    .get(userId) as { token_version: number } | undefined;
+  const user = (await getDb()
+    .then((db) =>
+      db.prepare("SELECT token_version FROM users WHERE id = ?").get(userId),
+    )) as { token_version: number } | undefined;
   const token = signJwt({
     userId,
     email,
@@ -104,7 +105,7 @@ export async function createSession(
  */
 export async function invalidateSessions(userId: string) {
   const { getDb } = await import("@/lib/auth/db");
-  getDb()
+  (await getDb())
     .prepare(
       "UPDATE users SET token_version = token_version + 1, updated_at = ? WHERE id = ?",
     )
@@ -129,10 +130,10 @@ export async function getSession(): Promise<SessionPayload | null> {
   const payload = verifyJwt(token);
   if (!payload) return null;
   const { getDb } = await import("@/lib/auth/db");
-  const db = getDb();
-  const user = db
+  const db = await getDb();
+  const user = (await db
     .prepare("SELECT password_changed_at, token_version FROM users WHERE id = ?")
-    .get(payload.userId) as Record<string, unknown> | undefined;
+    .get(payload.userId)) as Record<string, unknown> | undefined;
   if (!user) return null;
   // Сессии, инвалидированные logout'ом (token_version выше значения в токене),
   // отклоняются, даже если сам JWT ещё не истёк. Токен БЕЗ claim tokenVersion

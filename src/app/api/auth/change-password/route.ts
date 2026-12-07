@@ -51,8 +51,8 @@ export async function POST(req: NextRequest) {
       return apiError(passwordError, 400)
     }
 
-    const db = getDb()
-    const user = db.prepare('SELECT id, password_hash, email FROM users WHERE id = ?').get(session.userId) as Record<string, unknown> | undefined
+    const db = await getDb()
+    const user = (await db.prepare('SELECT id, password_hash, email FROM users WHERE id = ?').get(session.userId)) as Record<string, unknown> | undefined
 
     if (!user) {
       return apiError('Пользователь не найден', 404)
@@ -66,7 +66,7 @@ export async function POST(req: NextRequest) {
     const passwordHash = await hashPassword(newPassword)
     const now = new Date().toISOString()
 
-    db.prepare('UPDATE users SET password_hash = ?, password_changed_at = ?, updated_at = ? WHERE id = ?').run(passwordHash, now, now, session.userId)
+    await db.prepare('UPDATE users SET password_hash = ?, password_changed_at = ?, updated_at = ? WHERE id = ?').run(passwordHash, now, now, session.userId)
 
     // Пароль уже изменён в БД — если установка нового cookie упадёт, клиент
     // не должен получать 500 (повторный submit вернёт «Неверный текущий

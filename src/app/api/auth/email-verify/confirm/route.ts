@@ -44,10 +44,10 @@ export async function POST(req: NextRequest) {
       return rateLimitResponse(rl.resetMs);
     }
 
-    const db = getDb();
-    const user = db
+    const db = await getDb();
+    const user = (await db
       .prepare("SELECT email, email_verified FROM users WHERE id = ?")
-      .get(session.userId) as
+      .get(session.userId)) as
       | { email: string; email_verified: number }
       | undefined;
 
@@ -58,13 +58,13 @@ export async function POST(req: NextRequest) {
       return apiError("Email уже подтверждён", 400);
     }
 
-    const token = db
+    const token = (await db
       .prepare(
         `SELECT id, code FROM verification_tokens
          WHERE user_id = ? AND type = 'email_verify' AND used = 0 AND expires_at > datetime('now')
          ORDER BY created_at DESC LIMIT 1`,
       )
-      .get(session.userId) as { id: string; code: string } | undefined;
+      .get(session.userId)) as { id: string; code: string } | undefined;
 
     const codeMatches = token
       ? safeEqual(token.code, hashCode(code)) ||
@@ -85,21 +85,27 @@ export async function POST(req: NextRequest) {
       return apiError("Неверный код", 400);
     }
 
-    // Условное поглощение токена: два параллельных запроса с одним кодом
-    // не могут оба пройти — второй получит changes === 0
-    const applied = db.transaction(() => {
-      const consumed = db
-        .prepare(
-          "UPDATE verification_tokens SET used = 1 WHERE id = ? AND used = 0",
-        )
-        .run(token.id);
-      if (consumed.changes === 0) return false;
+    // Условное поглощение токена без транзакции: CAS-условие used = 0
+    // сохранено — два параллельных запроса с одним кодом не могут оба
+    // пройти, второй получит changes === 0
+    const consumed = await db
+      .prepare(
+        "UPDATE verification_tokens SET used = 1 WHERE id = ? AND used = 0",
+      )
+      .run(token.id);
 
-      db.prepare(
-        "UPDATE users SET email_verified = 1, updated_at = datetime('now') WHERE id = ?",
-      ).run(session.userId);
-      return true;
-    })();
+    let applied = false;
+
+    if (consumed.changes === 0) {
+      applied = false;
+    } else {
+      await db
+        .prepare(
+          "UPDATE users SET email_verified = 1, updated_at = datetime('now') WHERE id = ?",
+        )
+        .run(session.userId);
+      applied = true;
+    }
 
     if (!applied) {
       return apiError("Неверный код", 400);
