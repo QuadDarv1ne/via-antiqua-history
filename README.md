@@ -114,10 +114,25 @@ npm run dev
 
 ### ИИ-куратор (опционально)
 
-Чат с ИИ-куратором на главной странице работает через [Selectel AI Router](https://selectel.ru) (OpenAI-совместимый API). По умолчанию используется лёгкая модель `z-ai/glm-5.3-flash` — дешёвая и быстрая. Без ключа чат скрыт, сайт работает как обычно:
+Чат с ИИ-куратором на главной странице работает с любым OpenAI-совместимым
+LLM-провайдером. По умолчанию используется лёгкая модель `z-ai/glm-5.3-flash`
+через [Selectel AI Router](https://selectel.ru) — дешёвая и быстрая. Без ключа чат скрыт, сайт работает как обычно:
 
-- `SELECTEL_AI_API_KEY` — API-ключ Selectel AI (обязателен для чата)
-- `SELECTEL_AI_MODEL` — модель (по умолчанию `z-ai/glm-5.3-flash`, см. `selectel-ai.cfg`)
+- `LLM_API_KEY` — API-ключ провайдера (обязателен для чата)
+- `LLM_MODEL` — модель (по умолчанию `z-ai/glm-5.3-flash`, модели Selectel — в `selectel-ai.cfg`)
+- `LLM_BASE_URL` — базовый URL API (по умолчанию `https://api.selectel.ru/aig/v1`)
+
+**Автономный режим (локальная модель, как в проекте «Дека»):** без внешних
+AI-сервисов, данные не покидают вашу машину/VPS:
+
+```bash
+docker compose -f docker-compose.ollama.yml up -d --build
+docker compose -f docker-compose.ollama.yml logs -f ollama-init  # ждать «Модель готова.»
+```
+
+Поднимает Ollama с русской моделью `qwen2.5:3b-instruct` (~2 ГБ, работает
+без GPU) и настраивает приложение на неё автоматически. Модель меняется
+переменной `LLM_MODEL`.
 
 История диалога хранится только в браузере пользователя (localStorage), на сервере не сохраняется.
 

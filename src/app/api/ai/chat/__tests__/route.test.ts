@@ -46,6 +46,7 @@ vi.mock("@/lib/ai/selectel", async (importOriginal) => {
   };
 });
 
+
 const { POST } = await import("../route");
 const { getDb } = await import("@/lib/auth/db");
 const { signJwt } = await import("@/lib/auth/utils");
@@ -112,19 +113,19 @@ describe("POST /api/ai/chat", () => {
     expect(res.status).toBe(400);
   });
 
-  it("503 без SELECTEL_AI_API_KEY", async () => {
-    const prev = process.env.SELECTEL_AI_API_KEY;
-    delete process.env.SELECTEL_AI_API_KEY;
+  it("503 без LLM_API_KEY", async () => {
+    const prev = process.env.LLM_API_KEY;
+    delete process.env.LLM_API_KEY;
     try {
       const res = await authed({ message: "Привет" });
       expect(res.status).toBe(503);
     } finally {
-      if (prev !== undefined) process.env.SELECTEL_AI_API_KEY = prev;
+      if (prev !== undefined) process.env.LLM_API_KEY = prev;
     }
   });
 
   it("возвращает ответ модели и передаёт системный промпт", async () => {
-    process.env.SELECTEL_AI_API_KEY = "test-key";
+    process.env.LLM_API_KEY = "test-key";
     createChatCompletionMock.mockResolvedValueOnce({
       content: "Начните с Древней Греции!",
       model: "z-ai/glm-5.3-flash",
@@ -150,14 +151,14 @@ describe("POST /api/ai/chat", () => {
       expect(messages[messages.length - 1].content).toBe("Что посмотреть новичку?");
       expect(call[1].maxTokens).toBeGreaterThan(0);
     } finally {
-      delete process.env.SELECTEL_AI_API_KEY;
+      delete process.env.LLM_API_KEY;
       createChatCompletionMock.mockClear();
       clearRateLimitStore();
     }
   });
 
   it("отфильтровывает некорректную историю и обрезает лишнее", async () => {
-    process.env.SELECTEL_AI_API_KEY = "test-key";
+    process.env.LLM_API_KEY = "test-key";
     createChatCompletionMock.mockResolvedValueOnce({
       content: "ок",
       model: "z-ai/glm-5.3-flash",
@@ -179,14 +180,14 @@ describe("POST /api/ai/chat", () => {
       expect(messages.length).toBe(3);
       expect(messages[1]).toMatchObject({ role: "user", content: "нормальный" });
     } finally {
-      delete process.env.SELECTEL_AI_API_KEY;
+      delete process.env.LLM_API_KEY;
       createChatCompletionMock.mockClear();
       clearRateLimitStore();
     }
   });
 
   it("503 при ошибке роутера", async () => {
-    process.env.SELECTEL_AI_API_KEY = "test-key";
+    process.env.LLM_API_KEY = "test-key";
     createChatCompletionMock.mockRejectedValueOnce(
       new Error("Selectel AI Router error 500: boom"),
     );
@@ -194,14 +195,14 @@ describe("POST /api/ai/chat", () => {
       const res = await authed({ message: "Привет" });
       expect(res.status).toBe(503);
     } finally {
-      delete process.env.SELECTEL_AI_API_KEY;
+      delete process.env.LLM_API_KEY;
       createChatCompletionMock.mockClear();
       clearRateLimitStore();
     }
   });
 
   it("429 при превышении rate limit", async () => {
-    process.env.SELECTEL_AI_API_KEY = "test-key";
+    process.env.LLM_API_KEY = "test-key";
     createChatCompletionMock.mockResolvedValue({
       content: "ок",
       model: "z-ai/glm-5.3-flash",
@@ -216,7 +217,7 @@ describe("POST /api/ai/chat", () => {
       const res = await POST(chatRequest({ message: "ещё вопрос" }));
       expect(res.status).toBe(429);
     } finally {
-      delete process.env.SELECTEL_AI_API_KEY;
+      delete process.env.LLM_API_KEY;
       createChatCompletionMock.mockClear();
       clearRateLimitStore();
     }
