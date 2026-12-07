@@ -63,3 +63,6 @@ data/
 *.db-shm
 .env
 .mimocode
+
+.vercel
+.env*
