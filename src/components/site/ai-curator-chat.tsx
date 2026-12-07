@@ -24,7 +24,13 @@ const WELCOME: AiChatMessage = {
     "Здравствуйте! Я — Куратор «Исторического Лабиринта». Помогу разобраться в истории Древнего мира и подскажу, что посмотреть на сайте. Спросите что-нибудь!",
 };
 
-function MessageBubble({ message }: { message: AiChatMessage }) {
+function MessageBubble({
+  message,
+  showModel,
+}: {
+  message: AiChatMessage;
+  showModel?: boolean;
+}) {
   const isUser = message.role === "user";
   return (
     <div
@@ -38,15 +44,22 @@ function MessageBubble({ message }: { message: AiChatMessage }) {
           <Bot className="h-3.5 w-3.5" aria-hidden="true" />
         </span>
       )}
-      <div
-        className={cn(
-          "max-w-[85%] rounded-2xl px-3.5 py-2 text-sm leading-relaxed whitespace-pre-wrap break-words",
-          isUser
-            ? "bg-primary text-primary-foreground rounded-br-sm"
-            : "bg-muted/60 text-foreground rounded-bl-sm border border-border/50",
+      <div className={cn("max-w-[85%] min-w-0", isUser && "flex flex-col items-end")}>
+        <div
+          className={cn(
+            "rounded-2xl px-3.5 py-2 text-sm leading-relaxed whitespace-pre-wrap break-words",
+            isUser
+              ? "bg-primary text-primary-foreground rounded-br-sm"
+              : "bg-muted/60 text-foreground rounded-bl-sm border border-border/50",
+          )}
+        >
+          {message.content}
+        </div>
+        {showModel && message.model && !isUser && (
+          <p className="mt-0.5 pl-1 text-[10px] text-muted-foreground/60">
+            {message.model}
+          </p>
         )}
-      >
-        {message.content}
       </div>
     </div>
   );
@@ -80,51 +93,73 @@ export function AiCuratorChat() {
   // отвечает 401, но кнопка без блокировки вводит в заблуждение
   const canSend = Boolean(user) && input.trim().length > 0 && !sending;
 
-  const send = React.useCallback(async () => {
+  const request = React.useCallback(
+    async (text: string, outgoing: AiChatMessage[]) => {
+      // WELCOME — локальная заставка, в историю API не попадает
+      const history = outgoing
+        .filter((m) => m !== WELCOME)
+        .slice(-12)
+        .map(({ role, content }) => ({ role, content }));
+
+      setMessages((prev) => [...prev, { role: "user", content: text }]);
+      setSending(true);
+      setError(null);
+
+      try {
+        const res = await fetch("/api/ai/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ message: text, history }),
+        });
+        const data: {
+          ok: boolean;
+          data?: { reply?: string; model?: string };
+          error?: string;
+        } = await res.json().catch(() => ({ ok: false, error: "Ошибка сети" }));
+
+        if (!res.ok || !data.ok || !data.data?.reply) {
+          setError(data.error || "ИИ-куратор временно недоступен");
+        } else {
+          const reply: AiChatMessage = {
+            role: "assistant",
+            content: data.data.reply,
+          };
+          if (data.data.model) reply.model = data.data.model;
+          setMessages((prev) => {
+            const next = [...prev, reply];
+            // В localStorage — без WELCOME-заставки
+            saveAiChatHistory(
+              next.filter((m) => m !== WELCOME),
+            );
+            return next;
+          });
+        }
+      } catch {
+        setError("Ошибка сети. Проверьте подключение");
+      } finally {
+        setSending(false);
+        inputRef.current?.focus();
+      }
+    },
+    [],
+  );
+
+  const send = React.useCallback(() => {
     const text = input.trim();
     if (!text || sending || !user) return;
-
-    const outgoing = messages;
-    // WELCOME — локальная заставка, в историю API не попадает
-    const history = outgoing
-      .filter((m) => m.content !== WELCOME.content)
-      .slice(-12)
-      .map(({ role, content }) => ({ role, content }));
-
-    setMessages((prev) => [...prev, { role: "user", content: text }]);
     setInput("");
-    setSending(true);
-    setError(null);
+    void request(text, messages);
+  }, [input, sending, user, messages, request]);
 
-    try {
-      const res = await fetch("/api/ai/chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: text, history }),
-      });
-      const data: { ok: boolean; data?: { reply?: string }; error?: string } =
-        await res.json().catch(() => ({ ok: false, error: "Ошибка сети" }));
-
-      if (!res.ok || !data.ok || !data.data?.reply) {
-        setError(data.error || "ИИ-куратор временно недоступен");
-      } else {
-        const reply = data.data.reply;
-        setMessages((prev) => {
-          const next = [...prev, { role: "assistant" as const, content: reply }];
-          // В localStorage — без WELCOME-заставки
-          saveAiChatHistory(
-            next.filter((m) => m.content !== WELCOME.content),
-          );
-          return next;
-        });
-      }
-    } catch {
-      setError("Ошибка сети. Проверьте подключение");
-    } finally {
-      setSending(false);
-      inputRef.current?.focus();
-    }
-  }, [input, sending, user, messages]);
+  // Подсказка отправляется сразу одним кликом — вставка в поле лишний шаг
+  const sendSuggestion = React.useCallback(
+    (text: string) => {
+      if (sending || !user) return;
+      setError(null);
+      void request(text, messages);
+    },
+    [sending, user, messages, request],
+  );
 
   const reset = React.useCallback(() => {
     clearAiChatHistory();
@@ -141,6 +176,24 @@ export function AiCuratorChat() {
     },
     [send],
   );
+
+  // Закрытие панели по Escape — стандартное поведение диалогов
+  React.useEffect(() => {
+    if (!open) return;
+    const onEscape = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    window.addEventListener("keydown", onEscape);
+    return () => window.removeEventListener("keydown", onEscape);
+  }, [open]);
+
+  // Auto-resize textarea: растёт с контентом до max-h-28 (Tailwind), затем скролл
+  React.useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 112)}px`;
+  }, [input]);
 
   // Чат виден только авторизованным: conversation-курирование привязано
   // к аккаунту (rate limit по userId), для гостей кнопка скрыта
@@ -218,7 +271,11 @@ export function AiCuratorChat() {
             className="flex-1 space-y-3 overflow-y-auto px-3 py-4"
           >
             {messages.map((m, i) => (
-              <MessageBubble key={`${m.role}-${i}`} message={m} />
+              <MessageBubble
+                key={i}
+                message={m}
+                showModel={i === messages.length - 1}
+              />
             ))}
             {sending && (
               <div className="flex items-center gap-2 text-muted-foreground text-xs px-1">
@@ -236,17 +293,14 @@ export function AiCuratorChat() {
             )}
           </div>
 
-          {/* Подсказки — только в начале диалога */}
+          {/* Подсказки — только в начале диалога, клик сразу отправляет */}
           {messages.length <= 1 && !sending && (
             <div className="px-3 pb-2 flex flex-wrap gap-1.5">
               {SUGGESTIONS.map((s) => (
                 <button
                   key={s}
                   type="button"
-                  onClick={() => {
-                    setInput(s);
-                    inputRef.current?.focus();
-                  }}
+                  onClick={() => sendSuggestion(s)}
                   className="rounded-full border border-border/70 bg-muted/40 px-2.5 py-1 text-[11px] text-muted-foreground hover:text-foreground hover:bg-accent/60 hover:border-border transition-colors"
                 >
                   {s}
